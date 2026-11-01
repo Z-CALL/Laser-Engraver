@@ -51,7 +51,8 @@ void MX_USART6_UART_Init(void);
 
 /* USER CODE BEGIN Prototypes */
 
-#define USART3_CMD_BUF_SIZE  69      /* 一帧 69 字节：DMA 收满 69 即帧边界 */
+#define USART3_FRAME_SIZE     4
+#define USART3_CMD_BUF_SIZE   1024
 
 HAL_StatusTypeDef USART3_RxStart(void);
 void              USART3_StopReceiveDMA(void);

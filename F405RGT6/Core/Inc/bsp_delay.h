@@ -11,6 +11,8 @@ extern uint64_t delay_block;
 
 typedef struct alarm_node{
     struct alarm_node* front;
+	uint8_t id;
+	uint8_t lock;
     uint32_t time;
     uint32_t DWT_start;
     uint32_t DWT_time_ticks;

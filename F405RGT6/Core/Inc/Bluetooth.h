@@ -2,9 +2,8 @@
 #define __BLUETOOTH_H
 
 void Send_Next();
+void Send_Again();
 void Send_USART_TIMEOUT();
-int8_t BT_Init();
-int8_t BT_Send_Ctrl();
-void waiting();
+int8_t WatingStart();
 
 #endif

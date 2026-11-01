@@ -32,3 +32,15 @@ HEADERS  += widget.h \
         serialio.h
 
 FORMS    += widget.ui
+
+# ---------------------------------------------------------------------------
+# uic 产物（ui_*.h）不要落回源码目录。
+#
+# 内源构建（构建目录 = 源码目录）时 qmake 默认把 ui_widget.h 写回 Qt/ 根，
+# 而 Qt5 和 Qt6 生成的版本内容不同、会互相覆盖：
+#     Qt5 版写 #include <QtWidgets/QAction>
+#     Qt6 版写 #include <QtGui/QAction>      （Qt6 把 QAction 从 QtWidgets 挪到了 QtGui）
+# 谁覆盖谁，另一方下次编译就报 "QtWidgets/QAction: No such file or directory"。
+#
+# 指到构建目录的子目录之后，两个 kit 各生成各的，切版本不用再手工删文件。
+UI_DIR = $$OUT_PWD/generated

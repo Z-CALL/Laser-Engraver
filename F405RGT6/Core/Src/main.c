@@ -66,17 +66,16 @@ uint8_t req_pending = 0;                          	/* 1 = 已发出，等 67 字
 uint32_t req_sent_ms = 0;
 volatile uint8_t need_send_ctl = 0;   				      /* 1 = 该发控制信号了 */
 uint8_t RX_number = 0;
-uint8_t RX_data[8][64] = {0};
-uint8_t RX_Ctl[8];
+uint8_t RX_data[1024][2] = {0};						//1024个缓冲区，[x][0]代表命令，[x][1]代表所对应的信息
 uint32_t RX_write_cusor = 0;
 uint32_t work_cusor = 0;
-uint32_t work_cusor_point = 0;
 volatile uint8_t work_cusor_flag = 0;
+uint8_t DataBackFlag = 0;
 
 uint32_t x_work_orgin = 0;
 uint32_t y_work_orgin = 0;
 
-uint8_t DataBack[3] = {0x33, 0x00, 0xEE};
+uint8_t DataBack[4] = {0x33, 0x00, 0x00, 0xCC};
 uint8_t UART_Idle = 0;
 
 /* USER CODE END PV */
@@ -199,7 +198,7 @@ int main(void)
 	OLED_ShowNum(  40, 32, x.all_point, OLED_FONT_08, 1);
 	OLED_Refresh();
 
-	goto_point(x_work_orgin,y_work_orgin);
+//	goto_point(x_work_orgin,y_work_orgin);
 
 	/* ★ 加工前的额外定位：先回作业原点，再移到 (X=500, Y=10)，
 	   然后从这里开始雕。
@@ -208,7 +207,7 @@ int main(void)
 	     两边会打架。
 	   ★ 想直接去 (500,10)、不回原点，就把上面那句删掉；
 	     想改目标点就改这两个数（单位 = 像素点，和作业原点同一套）。 */
-	goto_point(500+x.all_point, 240+350 );
+	goto_point(0+x.all_point, 0 );
     HAL_GPIO_TogglePin(x_dir_grop, x_dir_pin);
 
 	x.lock        = 0;
@@ -330,14 +329,13 @@ int main(void)
 	
 #else
 
-	if(BT_Send_Ctrl() != 1){
-		for(int i = 0; i < 8; i++){
-			memset(RX_data[i], 0, 64);
-		}
-		char program_error[] = {"BT Try again..."};
+	if(WatingStart() != 1){
+		memset(RX_data, 0, 1024 * 2);
+		memset(usart3_cmd_buf, 0, USART3_CMD_BUF_SIZE);
+		char program_error[] = {"UR Try again..."};
 		OLED_ShowString(0, 16, program_error, OLED_FONT_08, 1);
 		OLED_Refresh();
-		if(BT_Send_Ctrl() != 1){
+		if(WatingStart() != 1){
             char program_error[] = {"USART error!!!"};
             OLED_ShowString(0, 32, program_error, OLED_FONT_08, 1);
             OLED_Refresh();
@@ -345,10 +343,9 @@ int main(void)
 		}
 	}
 	
-	OLED_ShowNum(0,16,y.all_point,OLED_FONT_08, 1);
-	OLED_ShowNum(0,32,x.all_point,OLED_FONT_08, 1);
+	OLED_ShowNum(0,16,x.all_point,OLED_FONT_08, 1);
+	OLED_ShowNum(0,32,y.all_point,OLED_FONT_08, 1);
     OLED_Refresh();
-	waiting();
 	USART3_RxStart();
 	goto_point(x_work_orgin,y_work_orgin);
     x.lock        = 0;
@@ -376,75 +373,87 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  while (1)
-  {
+  	while (1)
+  	{
     /* USER CODE END WHILE */
 
-      RX_number = USART3_RxPoll();
-      if(RX_number == USART3_CMD_BUF_SIZE){
-		if(usart3_cmd_buf[0] == 0x55 && usart3_cmd_buf[68] == 0xAA){
-			memcpy(RX_data[(RX_write_cusor % 8)], usart3_cmd_buf + 2, 64);
-			usart3_cmd_buf[0] = 0x00;
-			usart3_cmd_buf[68] = 0x00;
-			RX_Ctl[(RX_write_cusor % 8)] = usart3_cmd_buf[1];
-			RX_write_cusor++;
+      	RX_number = USART3_RxPoll();
+      	if(RX_number >= USART3_FRAME_SIZE){
+			while((RX_number / 4) == 0){
+				if(usart3_cmd_buf[0] == 0x55 && usart3_cmd_buf[3] == 0xAA){
+					RX_data[(RX_write_cusor % 1024)][0] = usart3_cmd_buf[1];
+					RX_data[(RX_write_cusor % 1024)][1] = usart3_cmd_buf[2];
+					usart3_cmd_buf[0] = 0x00;
+					usart3_cmd_buf[1] = 0x00;
+					usart3_cmd_buf[2] = 0x00;
+					usart3_cmd_buf[3] = 0x00;
+					RX_write_cusor++;
+				}else{
+					Send_Again();
+				}
+			}
+			RX_number = 0;
+			USART3_RxStart();
+      	}
+		if(work_cusor - RX_write_cusor == 1023){
+			x.lock = 1;
 		}
-	    RX_number = 0;
-		USART3_RxStart();
-      }
-	  
-      if(y.cur_point >= y.all_point){
-        HAL_TIM_Base_Stop_IT(&htim2);
-        laser_close();
-		OLED_Clear();
-        char program_end[] = {"program end!"};
-        OLED_ShowString(0, 0, program_end, OLED_FONT_08, 1);
-		OLED_ShowNum(0,16,y.cur_point,OLED_FONT_08, 1);
-		OLED_ShowNum(0,32,x.cur_point,OLED_FONT_08, 1);
-        OLED_ShowString(0, 0, program_end, OLED_FONT_08, 1);
-        OLED_Refresh();
-        while(1);
-      }
 
-      if(x.add_flag){
-        x.add_flag = 0;
-        laser_open();
+		// if(work_cusor > RX_write_cusor){
+		// 	Send_Next();
+		// }
+	  
+		if(y.cur_point >= y.all_point){
+			HAL_TIM_Base_Stop_IT(&htim2);
+			laser_close();
+			OLED_Clear();
+			char program_end[] = {"program end!"};
+			OLED_ShowString(0, 0, program_end, OLED_FONT_08, 1);
+			OLED_ShowNum(0,16,y.cur_point,OLED_FONT_08, 1);
+			OLED_ShowNum(0,32,x.cur_point,OLED_FONT_08, 1);
+			OLED_ShowString(0, 0, program_end, OLED_FONT_08, 1);
+			OLED_Refresh();
+			while(1);
+		}
+
+		if(x.add_flag){
+			x.add_flag = 0;
+			laser_open();
 		  
 #if TIME_DELAY
 		  
-        alarm = Creat_alarm(RX_data[work_cusor % 8][work_cusor_point] * LASER_POWER);
-        if(alarm == NULL){
-            HAL_TIM_Base_Stop_IT(&htim2);
-			OLED_Clear();
-            char program_error[] = {"program error!!!"};
-            OLED_ShowString(0, 0, program_error, OLED_FONT_08, 1);
-            char program_error_1[] = {"delay_error!!!"};
-            OLED_ShowString(0, 16, program_error_1, OLED_FONT_08, 1);
-            OLED_Refresh();
-            while(1);
-        }
+			alarm = Creat_alarm(RX_data[work_cusor % 1024][1] * LASER_POWER);
+			if(alarm == NULL){
+				HAL_TIM_Base_Stop_IT(&htim2);
+				OLED_Clear();
+				char program_error[] = {"program error!!!"};
+				OLED_ShowString(0, 0, program_error, OLED_FONT_08, 1);
+				char program_error_1[] = {"delay_error!!!"};
+				OLED_ShowString(0, 16, program_error_1, OLED_FONT_08, 1);
+				OLED_Refresh();
+				while(1);
+			}
 		  
 #else
 		  
-        set_delay_time(RX_data[(work_cusor % 8)][work_cusor_point] * LASER_POWER);
+        	set_delay_time(RX_data[work_cusor][1] * LASER_POWER);
 		  
 #endif
 		
-		DataBack[1] = RX_data[(work_cusor % 8)][work_cusor_point];
-		if(UART_Idle == 0){
-			USART3_SendDMA(DataBack, 3);
-		}
-		
-		
-		work_cusor_point++;
-		if(work_cusor_point == 64 || work_cusor_flag == 1){
-			work_cusor_flag = 0;
-			work_cusor++;
-			work_cusor_point = 0;
-		}
-      }
-	  
+			DataBack[1] = RX_data[work_cusor][0];
+			DataBack[2] = RX_data[work_cusor][1];
+			DataBackFlag = 1;
 
+			work_cusor++;
+			if(work_cusor == 1024){
+				work_cusor = 0;
+			}
+		}
+	  
+		if(DataBackFlag == 1){
+			USART3_SendDMA(DataBack, 4);
+			DataBackFlag = 0;
+		}
       delay_till();
 	  
 #if TIME_DELAY
@@ -459,9 +468,10 @@ int main(void)
 #endif
 	  
     /* USER CODE BEGIN 3 */
-  }
+	}
   /* USER CODE END 3 */
 }
+
 
 
 

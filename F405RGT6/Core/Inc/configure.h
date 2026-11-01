@@ -7,7 +7,7 @@
 /**************************功能参数配置**************************/
 
 //激光强弱，数字越大越强，但是得配合自己得实际情况而定
-#define LASER_POWER 4
+#define LASER_POWER 6
 
 #if 0
 //速度配置，目前通过提升中断频率来提升雕刻速度
@@ -35,8 +35,11 @@ extern uint16_t RASTER_TIM2_PERIOD;
 //激光使用的定时方式，1代表使用链表定时（可实现多任务定时），0代表使用延时定时（只支持单任务）
 #define TIME_DELAY 1
 
+//延时队列的长度
+#define DELAY_QUEUE_SIZE 16
+
 //选择使用蓝牙还是从TF卡中获取数据
-#define BT_or_TFCard 1
+#define BT_or_TFCard 0
 
 
 
@@ -82,10 +85,10 @@ extern uint16_t RASTER_TIM2_PERIOD;
 #define x_limit_l_active    0
 
 #define y_limit_d_grop      GPIOC
-#define y_limit_d_pin       GPIO_PIN_0
+#define y_limit_d_pin       GPIO_PIN_1
 #define y_limit_d_active    1
 #define y_limit_u_grop      GPIOC
-#define y_limit_u_pin       GPIO_PIN_1
+#define y_limit_u_pin       GPIO_PIN_0
 #define y_limit_u_active    1
 
 /*  
@@ -96,12 +99,13 @@ extern uint16_t RASTER_TIM2_PERIOD;
 
 
 /**************************错误码**************************/
-#define BT_INIT_TIMEOUT     0x10		//蓝牙初始化超时
+#define BT_INIT_TIMEOUT     0xFF		//串口初始化超时，返回-1
+#define UR_RECEIVE_ERROR    0xFE		//串口填充缓冲区时接收数据超时，返回-2
 
 
 /**************************通信协议（不建议修改）**************************/
 
-//RX_Ctl的控制位
+//RX_Ctl的控制位;(0x55,0xAA);
 #define RX_Gray_Data 	    0x11
 #define RX_NewLine		    0x22
 #define RX_Ctrl			    0x33
@@ -109,29 +113,14 @@ extern uint16_t RASTER_TIM2_PERIOD;
 #define TX_Ctrl			    0x55
 #define RX_waiting		    0x66
 #define TX_Ready 		    0x77
+#define TX_Again 		    0x88
 
-//收到0x33后的信息位
-#define X_ALL_POINT	        0x44
-#define Y_ALL_POINT	        0x55
-#define WorkSpeed	        0x66
+//收到0x44,0xBB后的信息位
+#define X_ALL_POINT	        0x11
+#define Y_ALL_POINT	        0x22
+#define WorkSpeed	        0x33
+#define X_Work_Orgin	    0x44
+#define Y_Work_Orgin	    0x55
 
-/* 	
- *	偏移	长		内容
- *  0		1		0x55 帧头
- *  1		1		0x33 控制位
- *  2		1		0x44 X 字段标签
- *  3-4		2		X 轴一行像素点（大端）
- *  5		1		0x55 Y 字段标签
- *  6-7		2		Y 轴一列像素点（大端）
- *  8		1		0x66 速度字段标签
- *  9		1		加工速度
- * 	10		1		0x77 X轴作业原点标签
- *	11-12	2		X轴作业原点
- *	13		1		0x88 Y轴作业原点标签
- *	14-15	2		Y轴作业原点
- *  16-65	56		0xFF 填充
- *  66-67	2		CRC16（大端）
- *  68		1		0xAA 帧尾
-*/
 
 #endif

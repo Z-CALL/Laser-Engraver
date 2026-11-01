@@ -95,11 +95,9 @@ typedef enum state{
 	extern uint32_t req_sent_ms;
 	extern volatile uint8_t need_send_ctl;   				/* 1 = 该发控制信号了 */
 	extern uint8_t RX_number;
-	extern uint8_t RX_data[8][64];
-	extern uint8_t RX_Ctl[8];
+	extern uint8_t RX_data[1024][2];
 	extern uint32_t RX_write_cusor;
 	extern uint32_t work_cusor;
-	extern uint32_t work_cusor_point;
 	extern volatile uint8_t work_cusor_flag;
 	
 	extern uint32_t x_work_orgin;

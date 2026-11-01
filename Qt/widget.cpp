@@ -297,7 +297,7 @@ void Widget::buildUi()
     /* 白底：和"白纸 + 烧黑"的实物观感一致 */
     m_monitor->setStyleSheet("background:#ffffff; color:#888;");
     m_monitor->setText(QStringLiteral("开工后这里会清空成白纸，并实时打出固件回传的每一个点\n"
-                                      "（固件每画完一个像素发一条 0x33 灰度 0xEE，烧过的地方显黑）"));
+                                      "（固件每消费一个像素回显一条 0x33 cmd 灰度 0xCC，烧过的地方显黑）"));
     m_monitor->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     m_viewStack->addWidget(m_monitor);
 
@@ -455,7 +455,7 @@ void Widget::buildUi()
     m_serIntervalSpin->setValue(6);
     m_serIntervalSpin->setSuffix(QStringLiteral(" ms"));
     m_serIntervalSpin->setToolTip(QStringLiteral(
-        "包间隔（节流）。69 字节/包，115200 下约 6ms 刚好跑满串口；"
+        "帧间隔（节流）。v2 一帧 4 字节，115200 下只占 0.35ms 线时；"
         "固件消化不过来（丢包/花纹错位）就往上加。0 = 不限速，仅本机虚拟串口联调用。"));
     m_serInfo = new QLabel(QStringLiteral("未打开"), m_mainPage);
     m_serInfo->setStyleSheet("color: gray;");
@@ -470,7 +470,7 @@ void Widget::buildUi()
     m_serModeCombo->addItem(QStringLiteral("握手模式（等固件 0x55 0x44 0xAA，来一个发一个）"));
     m_serModeCombo->addItem(QStringLiteral("自由模式（按包间隔自己发）"));
     m_serModeCombo->setToolTip(QStringLiteral(
-        "握手模式：固件每发一个 0x55+0x44+0xAA，上位机才下发一个数据包，"
+        "握手模式：固件每发一个 0x55+0x44+0xAA，上位机才下发一条数据帧，"
         "节奏完全由固件的物理动作（出光+走位）决定，不会灌爆它的缓冲。\n"
         "自由模式：上位机按包间隔定时往外吐，需要自己猜一个合适的间隔。"));
     serRow3->addWidget(new QLabel(QStringLiteral("模式"), m_mainPage));
@@ -502,7 +502,7 @@ void Widget::buildUi()
     m_serPreviewBtn = new QPushButton(QStringLiteral("仅打包"), m_mainPage);
     m_serPreviewBtn->setMinimumHeight(34);
     m_serPreviewBtn->setToolTip(QStringLiteral(
-        "不打开串口也能看：把前几包的字节结构、CRC、控制位打到日志，用来核对协议。"));
+        "不打开串口也能看：把数据帧和配置应答的字节结构打到日志，用来核对协议。"));
     serRow4->addWidget(m_serSendBtn, 2);
     serRow4->addWidget(m_serAbortBtn, 1);
     serRow4->addWidget(m_serPreviewBtn, 1);
@@ -541,8 +541,8 @@ void Widget::buildUi()
     m_serConfigBtn = new QPushButton(QStringLiteral("下发配置"), m_mainPage);
     m_serConfigBtn->setMinimumHeight(30);
     m_serConfigBtn->setToolTip(QStringLiteral(
-        "手动发送 0x33 配置包（69 字节）—— 调试用。\n\n"
-        "正常流程是固件发 0x55 0x55 0xAA 来要，上位机自动回一个配置包；\n"
+        "手动把 5 个配置字段应答一遍（各 4 字节）—— 调试用。\n\n"
+        "正常流程是固件逐项发 44 field BB 来要，上位机自动应答；\n"
         "这个按钮让你不用固件配合也能主动发一个。\n\n"
         "独立命令：不进队列、不受握手门控。\n"
         "图像下发途中会被拒绝，避免插进像素流里。\n"
@@ -740,7 +740,7 @@ void Widget::monitorBegin(int w, int h, bool bidi)
 /**
  * 收到一个像素：**按到达顺序**依次落在画布上。
  *
- * ★ 固件回传帧里不带坐标（只有 33 gg EE 三个字节），所以本来就只能按顺序落。
+ * ★ 固件回显帧里不带坐标（只有 33 cmd gray CC 四个字节），所以本来就只能按顺序落。
  *   而这恰好是最好的监控视角 —— 画出来的就是固件**实际的输出顺序**：
  *     · 正常       → 逐行从左到右铺满，最后和图纸一致
  *     · 重复某行   → 画面上出现重复的横带
@@ -856,7 +856,7 @@ void Widget::monitorEnd(bool aborted)
         txt += QStringLiteral("   ⚠ 多了 %1 点（固件多画了）").arg(m_monitorGot - total);
 
     if (m_ser)
-        txt += QStringLiteral("   回传帧 %1 条 / 丢弃 %2 条")
+        txt += QStringLiteral("   回显帧 %1 条 / 丢弃 %2 条")
                .arg(m_ser->reportCount()).arg(m_ser->reportDropped());
 
     m_monitorInfo->setText(txt);
@@ -982,8 +982,9 @@ void Widget::onSerialOpenClose()
     {
         logMsg(QStringLiteral("握手模式就绪。上位机「不会主动发任何数据」，"
                               "完全由固件发请求来驱动："), true);
-        logMsg(QStringLiteral("  · 0x55 0x44 0xAA → 回一个像素数据包（0x11 / 0x22）"), true);
-        logMsg(QStringLiteral("  · 0x55 0x55 0xAA → 回一个配置包（0x33）"), true);
+        logMsg(QStringLiteral("  · 0x55 0x44 0xAA → 回一条数据帧（cmd 0x11 / 0x22）"), true);
+        logMsg(QStringLiteral("  · 0x55 0x55 0xAA → 立刻回 55 66 AA（启动帧），"
+                              "随后它逐项来要 X/Y/速度/原点"), true);
         logMsg(QStringLiteral("★ 取像素前先点「发送整幅图」把数据装进队列；"
                               "配置包不用装载，固件来要就直接回。"), false);
         logMsg(QStringLiteral("（收到的上行字节会打在日志里；若一直没提示，说明字节根本没到）"), true);
@@ -1021,9 +1022,9 @@ void Widget::onSerialHsTimeoutChanged(int ms)
 
 void Widget::onSerialRequestReceived(int seq, int remaining)
 {
-    m_serBar->setFormat(QStringLiteral("握手第 %1 次请求 / 剩 %2 包").arg(seq).arg(remaining));
+    m_serBar->setFormat(QStringLiteral("握手第 %1 次请求 / 剩 %2 帧").arg(seq).arg(remaining));
     if (remaining > 0)
-        setStatus(QStringLiteral("握手中… 固件已请求 %1 次，已下发，剩 %2 包")
+        setStatus(QStringLiteral("握手中… 固件已请求 %1 次，已下发，剩 %2 帧")
                   .arg(seq).arg(remaining), true);
     else
         setStatus(QStringLiteral("固件第 %1 次请求，但队列已空 —— 未下发。"
@@ -1037,7 +1038,7 @@ void Widget::onSerialHandshakeTimeout(int waitedMs, int remaining)
     m_serAbortBtn->setEnabled(false);
     m_serOpenBtn->setEnabled(true);
     m_serBar->setFormat(QStringLiteral("握手超时"));
-    setStatus(QStringLiteral("握手超时：固件要过包之后就没了动静，%1 ms 没再收到请求，剩 %2 包未发")
+    setStatus(QStringLiteral("握手超时：固件要过数据之后就没了动静，%1 ms 没再收到请求，剩 %2 帧未发")
               .arg(waitedMs).arg(remaining), false);
     logMsg(QStringLiteral("[!] 该超时的含义是「固件要过一个包之后就不再来了」。"
                           "若从头到尾一次请求都没收到，那不是超时，"
@@ -1093,100 +1094,90 @@ void Widget::onSerialFirmwareReady(int count)
 /**
  * 只打包含、不落端口：用来在没接硬件时核对协议。
  *
- * 把第 0 行（自然序）与第 1 行（弓字形时倒序）的头几包打印出来，
- * 顺便把"行尾补 0x00 到 64 点 + 控制位置 0x22"这件事在日志里显式呈现。
+ * v2 一帧一个点，所以预览只打每行头几个点的 4 字节帧，够核对格式即可。
  */
 void Widget::onSerialPreview()
 {
     logMsg(QStringLiteral("—— 打包预览（不发串口）——"), true);
-    logMsg(QStringLiteral("帧结构: 0x55 + 控制位 + 64 字节像素 + CRC16H + CRC16L + 0xAA = 69 字节"), true);
+    logMsg(QStringLiteral("数据帧: 0x55 + cmd + gray + 0xAA = 4 字节（v2 无 CRC）"), true);
+    logMsg(QStringLiteral("  cmd = 0x11 行内点 / 0x22 行尾点"), true);
 
-    /* 配置包不依赖图片，先单独dump 出来 —— 没接硬件也能逐字节核对 */
+    /* 配置应答不依赖图片，先单独 dump 出来 —— 没接硬件也能逐字节核对 */
     {
-        const int cx = m_cfgXSpin->value();
-        const int cy = m_cfgYSpin->value();
-        const int cs = m_cfgSpeedSpin->value();
+        const int cx  = m_cfgXSpin->value();
+        const int cy  = m_cfgYSpin->value();
+        const int cs  = m_cfgSpeedSpin->value();
         const int cox = m_cfgXOrgSpin->value();
         const int coy = m_cfgYOrgSpin->value();
-        const QByteArray cp = SerialIo::buildConfigPayload(cx, cy, cs, cox, coy);
 
-        QString chex;
-        for (int i = 0; i < cp.size(); ++i)
+        logMsg(QStringLiteral("[配置应答] 固件发 44 field BB，上位机回 44 hi lo BB（16 位大端）"), true);
+
+        const quint8 fields[5] = {
+            (quint8)SerialIo::CfgFieldX,       (quint8)SerialIo::CfgFieldY,
+            (quint8)SerialIo::CfgFieldSpeed,   (quint8)SerialIo::CfgFieldXOrigin,
+            (quint8)SerialIo::CfgFieldYOrigin
+        };
+        const char *names[5] = { "X 点数", "Y 点数", "速度", "X 原点", "Y 原点" };
+        const int   vals[5]  = { cx, cy, cs, cox, coy };
+
+        for (int i = 0; i < 5; ++i)
         {
-            if (i && (i % 16 == 0)) chex += QStringLiteral(" ");
-            chex += QStringLiteral("%1 ").arg((quint8)cp.at(i), 2, 16, QChar('0')).toUpper();
+            const QByteArray f = SerialIo::buildConfigFieldFrame(fields[i], cx, cy, cs, cox, coy);
+            QString hex;
+            for (int k = 0; k < f.size(); ++k)
+                hex += QStringLiteral("%1 ").arg((quint8)f.at(k), 2, 16, QChar('0')).toUpper();
+            logMsg(QStringLiteral("  请求 44 %1 BB → 应答 %2（%3 = %4）")
+                   .arg((int)fields[i], 2, 16, QChar('0')).toUpper()
+                   .arg(hex.trimmed())
+                   .arg(QString::fromLatin1(names[i]))
+                   .arg(vals[i]), true);
         }
-        logMsg(QStringLiteral("[配置包 0x33] X=%1(2B大端) Y=%2(2B大端) 速度=%3(1B) "
-                              "原点X=%4(2B大端) 原点Y=%5(2B大端)，后 50 字节 0xFF 填充")
-               .arg(cx).arg(cy).arg(cs).arg(cox).arg(coy), true);
-        logMsg(QStringLiteral("  载荷 64B: %1").arg(chex.trimmed()), true);
-        logMsg(QStringLiteral("  完整包 = 0x55 0x33 | 上述 64B | CRC16H CRC16L | 0xAA"
-                              "（CRC 覆盖控制位+载荷 = 65 字节，与数据包同算法）"), true);
     }
 
     if (m_gray.isNull())
     {
-        setStatus(QStringLiteral("配置包预览已输出；未载入图片，跳过数据包预览"), true);
-        logMsg(QStringLiteral("（未载入图片，跳过数据包预览）"), true);
+        setStatus(QStringLiteral("配置应答预览已输出；未载入图片，跳过数据帧预览"), true);
+        logMsg(QStringLiteral("（未载入图片，跳过数据帧预览）"), true);
         return;
     }
 
     const int w = m_gray.width();
     const int h = m_gray.height();
-    const int pktsPerRow = (w + 63) / 64;
     const bool bidi = m_bidiBox->isChecked();
 
-    logMsg(QStringLiteral("CRC    : CRC16-CCITT-FALSE(init 0xFFFF, poly 0x1021) 覆盖 控制位+64像素(65字节)"), true);
-    logMsg(QStringLiteral("尺寸   : %1 x %2，行宽 %1 点 → 每行 %3 包，共 %4 包")
-           .arg(w).arg(h).arg(pktsPerRow).arg((qint64)pktsPerRow * h), true);
+    logMsg(QStringLiteral("尺寸   : %1 x %2，共 %3 点 = %3 帧（每帧 4 字节）")
+           .arg(w).arg(h).arg((qint64)w * h), true);
     logMsg(QStringLiteral("排列   : %1")
            .arg(bidi ? QStringLiteral("弓字形(奇数行倒序)")
                      : QStringLiteral("自然行序")), true);
 
-    logMsg(QStringLiteral("上行   : 固件 → 上位机，两种 3 字节请求帧（无 CRC）："), true);
-    logMsg(QStringLiteral("           0x55 0x44 0xAA → 回一个像素数据包（0x11 或 0x22）"), true);
-    logMsg(QStringLiteral("           0x55 0x55 0xAA → 回一个配置包（0x33）"), true);
-    logMsg(QStringLiteral("         一个请求只换一个包，绝不多发"), true);
+    logMsg(QStringLiteral("上行   : 固件 → 上位机"), true);
+    logMsg(QStringLiteral("           0x55 0x44 0xAA → 回一条数据帧（BT_Init 阶段，共 1024 次）"), true);
+    logMsg(QStringLiteral("           0x55 0x55 0xAA → 回 0x55 0x66 0xAA，随后逐项要配置"), true);
+    logMsg(QStringLiteral("           0x55 0x77 0xAA → 就绪，等用户点「发送整幅图」后回 0x55 0x66 0xAA"), true);
+    logMsg(QStringLiteral("           0x33 cmd gray 0xCC → 回显，收到就补一条数据帧"), true);
     logMsg(QStringLiteral("         当前模式: %1")
            .arg(m_ser->isHandshake() ? QStringLiteral("握手（收到才发）")
                                      : QStringLiteral("自由（按间隔自己发）")), true);
     logMsg(QStringLiteral(""), true);
+
     for (int y = 0; y <= 1; ++y)
     {
         if (y >= h)
             break;
         const uchar *row = m_gray.constScanLine(y);
         const bool rev = bidi && ((y & 1) != 0);
-        for (int p = 0; p < pktsPerRow; ++p)
+        for (int c = 0; c < w && c < 4; ++c)
         {
-            const bool last = (p == pktsPerRow - 1);
-            const int col  = p * 64;
-            const int take = last ? (w - col) : 64;
-
-            QByteArray pix;
-            for (int k = 0; k < take; ++k)
-            {
-                const int c  = col + k;
-                const int sx = rev ? (w - 1 - c) : c;
-                pix.append((char)row[sx]);
-            }
-            const int pad = 64 - pix.size();
-            while (pix.size() < 64)
-                pix.append((char)0x00);
-
-            /* 与 SerialIo 内部完全一致的打包路径（借道一次临时打开是多余的，
-               这里直接调静态算 CRC，保证预览与实发同源） */
-            logMsg(QStringLiteral("y=%1 p=%2 ctrl=0x%3 有效%4点 补0x00 %5点 首4字节 %6")
-                   .arg(y).arg(p)
+            const int  sx   = rev ? (w - 1 - c) : c;
+            const bool last = (c == w - 1);
+            logMsg(QStringLiteral("y=%1 col=%2 cmd=0x%3 gray=0x%4 → 55 %3 %4 AA")
+                   .arg(y).arg(c)
                    .arg(last ? "22" : "11")
-                   .arg(take).arg(pad)
-                   .arg(QString::fromLatin1(pix.left(4).toHex(), 8).toUpper()), true);
-            if (p >= 2)
-            {
-                logMsg(QStringLiteral("  ... 本行其余 %1 包略").arg(pktsPerRow - p - 1), true);
-                break;
-            }
+                   .arg((int)(quint8)row[sx], 2, 16, QChar('0')).toUpper(), true);
         }
+        if (w > 4)
+            logMsg(QStringLiteral("  ... 本行其余 %1 点略").arg(w - 4), true);
     }
     logMsg(QStringLiteral("—— 预览结束，实际发送请点「发送整幅图」——"), true);
     setStatus(QStringLiteral("打包预览已输出到日志"), true);
@@ -1208,21 +1199,21 @@ void Widget::onCfgValueChanged()
                                m_cfgYOrgSpin->value());
 }
 
-/** 固件发 0x55 0x55 0xAA 来要配置：SerialIo 已经回好了，这里只更新界面状态。 */
+/** 固件发 0x55 0x55 0xAA 来要配置：SerialIo 已回 55 66 AA，接下来它会逐项要字段。 */
 void Widget::onSerialConfigRequest(int seq)
 {
-    setStatus(QStringLiteral("固件请求配置第 %1 次 → 已回 0x33 配置包"
-                             "（X=%2 Y=%3 速度=%4 原点=(%5,%6)）")
+    setStatus(QStringLiteral("固件请求配置第 %1 次 → 已回 55 66 AA，"
+                             "随后逐项应答（X=%2 Y=%3 速度=%4 原点=(%5,%6)）")
               .arg(seq).arg(m_cfgXSpin->value())
               .arg(m_cfgYSpin->value()).arg(m_cfgSpeedSpin->value())
               .arg(m_cfgXOrgSpin->value()).arg(m_cfgYOrgSpin->value()), true);
 }
 
 /**
- * 下发配置包（控制位 0x33）—— 手动按钮。
+ * 手动把 5 个配置字段应答一遍 —— 调试按钮。
  *
- * 正常流程是**固件发 0x55 0x55 0xAA 来要**；这个按钮是给调试用的，
- * 不用固件配合也能主动发一个。
+ * 正常流程是**固件逐项发 44 field BB 来要**，SerialIo 收到就自动应答；
+ * 这个按钮只是方便不接固件时核对字节。
  */
 void Widget::onSerialSendConfig()
 {
@@ -1235,8 +1226,8 @@ void Widget::onSerialSendConfig()
     {
         noticeInfo(QStringLiteral("提示"),
                    QStringLiteral("正在下发图像，请先等它发完或点「中止」，"
-                                  "再下发配置。\n\n"
-                                  "配置包插进像素流中间会让固件的状态机错乱。"));
+                                  "再发配置应答。\n\n"
+                                  "配置应答插进像素流中间会让固件的状态机错乱。"));
         return;
     }
 
@@ -1246,14 +1237,14 @@ void Widget::onSerialSendConfig()
 
     if (m_ser->sendConfigPacket(x, y, s))
     {
-        setStatus(QStringLiteral("配置已下发：X=%1 Y=%2 速度=%3 原点=(%4,%5)"
-                                 "（69 字节，CRC 覆盖 65 字节）")
+        setStatus(QStringLiteral("配置应答已发：X=%1 Y=%2 速度=%3 原点=(%4,%5)"
+                                 "（5 条 44 hi lo BB，各 4 字节）")
                   .arg(x).arg(y).arg(s)
                   .arg(m_cfgXOrgSpin->value()).arg(m_cfgYOrgSpin->value()), true);
     }
     else
     {
-        setStatus(QStringLiteral("配置下发失败，详见日志"), false);
+        setStatus(QStringLiteral("配置应答发送失败，详见日志"), false);
     }
 }
 
@@ -1328,7 +1319,7 @@ void Widget::onSerialSend()
     m_serTotalPkts = (int)qMin<qint64>(totalPkts, 2000000000LL);
     m_serBar->setRange(0, m_serTotalPkts);
     m_serBar->setValue(0);
-    m_serBar->setFormat(QStringLiteral("0/%1 包").arg(m_serTotalPkts));
+    m_serBar->setFormat(QStringLiteral("0/%1 帧").arg(m_serTotalPkts));
     m_serSendBtn->setEnabled(false);
     m_serAbortBtn->setEnabled(true);
     m_serOpenBtn->setEnabled(false);
@@ -1369,13 +1360,13 @@ void Widget::onSerialSend()
            固件那边此时正停在 waiting() 里反复发 55 77 AA 等这一帧。 */
         if (m_ser->sendStart())
         {
-            setStatus(QStringLiteral("已下发启动命令（55 66 AA），队列 %1 包待取 —— "
+            setStatus(QStringLiteral("已下发启动命令（55 66 AA），队列 %1 帧待取 —— "
                                      "等固件发 0x55 0x44 0xAA，来一个发一个")
                       .arg(m_ser->pendingPackets()), true);
         }
         else
         {
-            setStatus(QStringLiteral("数据已装载 %1 包，但启动命令下发失败 —— 见日志")
+            setStatus(QStringLiteral("数据已装载 %1 帧，但启动命令下发失败 —— 见日志")
                       .arg(m_serBar->maximum()), false);
         }
     }
@@ -1410,7 +1401,7 @@ void Widget::onSerialProgress(int sent, int total, int rows, int totalRows)
     /* 握手模式不改 format —— 那里由 onSerialRequestReceived 显示请求次数，
        更能反映"固件要了几次"。 */
     if (!m_ser->isHandshake())
-        m_serBar->setFormat(QStringLiteral("%1/%2 包  %3/%4 行")
+        m_serBar->setFormat(QStringLiteral("%1/%2 帧  %3/%4 行")
                             .arg(sent).arg(tot).arg(rows).arg(qMax(0, totalRows)));
     Q_UNUSED(rows);
 }
@@ -1432,7 +1423,7 @@ void Widget::onSerialFinished(bool aborted)
     }
     m_serBar->setValue(m_serBar->maximum());
     if (m_ser->isHandshake())
-        m_serBar->setFormat(QStringLiteral("完成 %1 包 / 固件请求 %2 次")
+        m_serBar->setFormat(QStringLiteral("完成 %1 帧 / 固件请求 %2 次")
                             .arg(m_serSentPkts).arg(m_ser->requestCount()));
     else
         m_serBar->setFormat(QStringLiteral("完成"));

@@ -8,17 +8,18 @@
 #include <QDateTime>
 #include <QVector>
 
-/* ============================ 回传帧（33 gg EE） ============================ */
+/* ============================ 回显帧（33 cmd gray CC） ============================ */
 
 /**
- * 组装一条回传帧（3 字节）。仅用于上位机自检 / 模拟发端。
- * 固件侧请照这个字节序发：0x33 | 灰度 | 0xEE
+ * 组装一条回显帧（4 字节）。仅用于上位机自检 / 模拟发端。
+ * 固件侧请照这个字节序发：0x33 | cmd | 灰度 | 0xCC
  */
-QByteArray SerialIo::buildReportFrame(quint8 gray)
+QByteArray SerialIo::buildReportFrame(quint8 cmd, quint8 gray)
 {
     QByteArray f;
     f.reserve(ReportFrameBytes);
     f.append((char)ReportHead);
+    f.append((char)cmd);
     f.append((char)gray);
     f.append((char)ReportTail);
     return f;
@@ -84,8 +85,8 @@ void SerialIo::setPrefillCount(int n)
 {
     /* 下限 1：固件不再开口要数据，预填充 0 会让它一上来就饿死。
        上限 8：固件侧 RX_data 只有 8 包深，再多会把未消费的包覆盖掉。 */
-    if (n < 1) n = 1;
-    if (n > 8) n = 8;
+    if (n < 0) n = 0;             /* 0 = 不预填充（v2 默认，也是推荐值） */
+    if (n > 16) n = 16;
     m_prefillCount = n;
 }
 
@@ -215,41 +216,24 @@ bool SerialIo::mayLogReport()
 /* ============================ 帧结构常量 ============================ */
 static const quint8  kHead      = 0x55;   /* 帧头 */
 static const quint8  kTail      = 0xAA;   /* 帧尾 */
-static const int     kPixPerPkt = 64;     /* 每包固定 64 个像素点 */
-static const int     kPktBytes  = 69;     /* 1 + 1 + 64 + 2 + 1 = 69 */
+static const int     kPixPerPkt = 1;      /* v2：一帧一个像素点 */
+static const int     kPktBytes  = 4;      /* 0x55 + cmd + gray + 0xAA */
+static const quint8  kCfgHead   = 0x44;   /* 配置请求/应答帧头 */
+static const quint8  kCfgTail   = 0xBB;   /* 配置请求/应答帧尾 */
 
 /* 队列水位：别一次把几十 MB 塞进 QSerialPort 的内部缓冲 */
 static const qint64  kHighWater = 128 * 1024;
 static const qint64  kLowWater  =  16 * 1024;
 
-/* 默认 6 ms/包 ≈ 69 字节 / 115200bps = 690 bit，8N1 是 10 bit/字节 → 6.0ms 线时。
-   所以 6ms 正好把串口跑满而不会在应用层堆积。固件消化不过来就往上调。 */
+/* 默认 6 ms/帧。v2 一帧 4 字节 = 40 bit，8N1 下只占 0.35ms 线时；
+   6ms 是给固件留的消化余量。只有自由模式才用得上，握手模式节奏由固件决定。 */
 static const int     kDefaultIntervalMs = 6;
 
-/* ============================ CRC ============================ */
-
-/**
- * CRC16-CCITT-FALSE  (poly 0x1021, init 0xFFFF, 不反转输入输出, 不异或输出)
- *
- * 校验范围 = 控制位 + 64 个像素 = 65 字节（不含帧头/帧尾）。
- * 发送顺序：高字节在前。
+/* ============================ CRC（v2 已取消）============================
+ * v1 的 69 字节包带 CRC16-CCITT-FALSE 校验；v2 改成 4 字节定长帧，
+ * 帧短、又有固定首尾字节，实测误帧率可以忽略，所以不再带 CRC。
+ * 若将来要加回校验，注意固件侧 usart3_cmd_buf 只有 4 字节，得同步扩容。
  */
-static quint16 crc16CcittFalse(const QByteArray &data)
-{
-    quint16 crc = 0xFFFF;
-    for (int i = 0; i < data.size(); ++i)
-    {
-        crc ^= (quint16)((quint8)data.at(i)) << 8;
-        for (int b = 0; b < 8; ++b)
-        {
-            if (crc & 0x8000)
-                crc = (quint16)((crc << 1) ^ 0x1021);
-            else
-                crc = (quint16)(crc << 1);
-        }
-    }
-    return crc;
-}
 
 /* ============================ 构造 / 析构 ============================ */
 
@@ -275,6 +259,7 @@ SerialIo::SerialIo(QObject *parent) :
     m_mode(ModeHandshake),
     m_reqCount(0),
     m_cfgReqCount(0),
+    m_againCount(0),
     m_fwErrCount(0),
     m_readyCount(0),
     m_hsSent(0),
@@ -288,9 +273,15 @@ SerialIo::SerialIo(QObject *parent) :
     m_reportCount(0),
     m_reportDropped(0),
     m_lastReportLogMs(0),
-    m_echoDriven(true),           /* 默认走新流控：固件只回显、不再发 55 44 AA */
-    m_echoPerPacket(64),          /* 兜底值：拿不到行信息时才用 */
-    m_prefillCount(2),            /* 1 包在雕 + 1 包备用 */
+    m_echoDriven(true),           /* ★ 必须开，而且两条补货路径要并存 —— 它们分管两个阶段：
+                                     ① 预取阶段：固件在 UR_ReceiveDataFrames() 里主动发
+                                        55 44 AA，一问一答把 RX_data[1024] 填满（路径 a）
+                                     ② 雕刻阶段：固件不再要数据，只每点一个点发回显
+                                        33 cmd gray CC，此时**唯一**的补货通道就是数回显（路径 b）
+                                     两段在时间上严格分离（预取是阻塞 for 循环，取满才进主循环），
+                                     所以并存不会重复发包。关掉回显驱动 = 雕刻到 1024 点后断粮。 */
+    m_echoPerPacket(1),           /* v2 一帧一点：1 条回显补 1 帧 */
+    m_prefillCount(0),            /* v2 不预填充：会打乱 BT_Init 的严格请求序列 */
     m_pumpedReports(0),
     m_rowPixels(0),               /* beginImage() 里按实际图宽填 */
     m_rowPackets(0),
@@ -396,8 +387,9 @@ bool SerialIo::open(const QString &portName)
 
     m_port->setPortName(portName);
 
-    /* 参数来自 setPortParams()，默认 115200 / 8 / 奇 / 1。
-       ⚠ 校验位必须与固件一致，否则从第 2 个字节起就会错位（见头文件说明）。 */
+    /* 参数来自 setPortParams()，默认 115200 / 8 / 无校验 / 1 —— 与固件 8N1 一致。
+       ⚠ 校验位必须与固件一致，否则从第 2 个字节起就会错位（见头文件说明）。
+       （原注释写的"奇校验"是旧方案残留，代码里 m_cfgParity 初值早就是 ParityNone。） */
     QSerialPort::DataBits db = QSerialPort::Data8;
     switch (m_cfgDataBits)
     {
@@ -455,13 +447,20 @@ bool SerialIo::open(const QString &portName)
         emit errorOccurred(m_state);
         return false;
     }
-    m_port->clear();
+    /* ★ 只清发送方向，绝不清接收方向。
+       固件一上电就发 55 55 AA（请求配置），然后在 10 秒窗口里等 55 66 AA。
+       如果用户是先复位板子、后点「打开串口」，这句请求此刻已经躺在驱动的接收缓冲里；
+       原来这里 clear() 两个方向一起清，等于把固件说的话吞了 ——
+       现象就是板子 OLED 报 USART TIMEOUT，而上位机日志一片空白，
+       看起来像"根本没通信过"，排查时会一路往接线和波特率上跑偏。 */
+    m_port->clear(QSerialPort::Output);
 
     m_inFlight   = 0;
     m_sentPkts   = 0;
     m_sentRows   = 0;
     m_reqCount   = 0;
     m_cfgReqCount = 0;
+    m_againCount  = 0;
     m_hsSent     = 0;
     m_finished   = false;
     m_rxTotal    = 0;
@@ -491,6 +490,7 @@ void SerialIo::close()
     m_inFlight = 0;
     m_reqCount = 0;
     m_cfgReqCount = 0;
+    m_againCount  = 0;
     m_hsSent   = 0;
     m_finished = false;
     m_state    = QStringLiteral("未打开");
@@ -525,49 +525,34 @@ int SerialIo::packetBytes()
 /* ============================ 打包 ============================ */
 
 /**
- * 拼一个完整数据包。pixels64 长度必须是 64。
+ * 拼一条数据帧（4 字节，无 CRC）。
  *
  *     偏移  0    : 0x55
- *     偏移  1    : 控制位
- *     偏移  2..65: 64 个像素灰度
- *     偏移 66..67: CRC16 大端
- *     偏移 68    : 0xAA
+ *     偏移  1    : cmd（0x11 行内点 / 0x22 行尾点）
+ *     偏移  2    : gray
+ *     偏移  3    : 0xAA
  */
-QByteArray SerialIo::buildPacket(quint8 ctrl, const QByteArray &pixels64) const
+QByteArray SerialIo::buildPacket(quint8 ctrl, quint8 gray) const
 {
-    QByteArray body;
-    body.reserve(1 + kPixPerPkt);
-    body.append((char)ctrl);
-    body.append(pixels64);                       /* 已是 64 字节 */
-
-    const quint16 crc = crc16CcittFalse(body);
-
     QByteArray pkt;
     pkt.reserve(kPktBytes);
     pkt.append((char)kHead);
-    pkt.append(body);
-    pkt.append((char)((crc >> 8) & 0xFF));       /* CRC 高字节 */
-    pkt.append((char)(crc & 0xFF));              /* CRC 低字节 */
+    pkt.append((char)ctrl);
+    pkt.append((char)gray);
     pkt.append((char)kTail);
     return pkt;
 }
 
 /* ============================ 单包发送 ============================ */
 
-bool SerialIo::sendPacket(quint8 ctrl, const QByteArray &pixels64)
+bool SerialIo::sendPacket(quint8 ctrl, quint8 gray)
 {
     if (!m_port->isOpen())
     {
         emit errorOccurred(QStringLiteral("串口未打开，无法发送"));
         return false;
     }
-    if (pixels64.size() != kPixPerPkt)
-    {
-        emit errorOccurred(QStringLiteral("像素字段必须为 %1 字节，当前 %2")
-                           .arg(kPixPerPkt).arg(pixels64.size()));
-        return false;
-    }
-    m_queue.enqueue(buildPacket(ctrl, pixels64));
+    m_queue.enqueue(buildPacket(ctrl, gray));
     kickTimerIfNeeded();
     return true;
 }
@@ -575,12 +560,14 @@ bool SerialIo::sendPacket(quint8 ctrl, const QByteArray &pixels64)
 /**
  * 换行。
  *
- * 若队列尾部的包本身就是 0x11 的数据包（= 还没有固件尚未见到的行边界），
- * 直接把它原地升级成 0x22 —— 这一包的 64 点立刻变成"新一行"的点，零浪费。
- * 否则补发一个全 0x00 的 0x22 空包，仅用于把行边界钉死。
+ * 若队列尾部的帧本身就是 0x11 的行内点，直接把它原地升级成 0x22 ——
+ * 那个点立刻变成"本行最后一个点"，零浪费。
+ * 否则补一条灰度 0x00 的 0x22 空点帧，仅用于把行边界钉死。
  *
- * ★ 判定条件必须是"队尾最后一个是 0x11"：因为它之后没有任何包，
- *   把换行信息挂在它身上才不会有别的像素插到"新行"里去。
+ * ★ 判定条件必须是"队尾最后一个是 0x11"：因为它之后没有任何帧，
+ *   把行尾信息挂在它身上才不会有别的像素插到"新行"里去。
+ * ★ v2 的 feedRow 已经自动给每行最后一个点打 0x22，这个函数只在
+ *   需要手动钉行边界时（比如外部逐点调用 sendPacket）才用得上。
  */
 bool SerialIo::sendNewline()
 {
@@ -593,93 +580,59 @@ bool SerialIo::sendNewline()
     if (!m_queue.isEmpty())
     {
         QByteArray &last = m_queue.last();
-        if (last.size() >= 2 && (quint8)last.at(1) == (quint8)CtrlData)
+        if (last.size() >= 3 && (quint8)last.at(1) == (quint8)CtrlData)
         {
-            QByteArray pix = last.mid(2, kPixPerPkt);
-            last = buildPacket((quint8)CtrlNewline, pix);
-            emitLog(QStringLiteral("[>] 换行：末包控制位 0x11 -> 0x22（复用 64 点，未补空包）"));
+            const quint8 gray = (quint8)last.at(2);
+            last = buildPacket((quint8)CtrlNewline, gray);
+            emitLog(QStringLiteral("[>] 换行：末帧 cmd 0x11 -> 0x22（复用该点灰度 %1）")
+                    .arg(gray));
             kickTimerIfNeeded();
             return true;
         }
     }
 
-    QByteArray zeros(kPixPerPkt, (char)0x00);
-    m_queue.enqueue(buildPacket((quint8)CtrlNewline, zeros));
-    emitLog(QStringLiteral("[>] 换行：补发 0x22 空包（64 x 0x00）"));
+    m_queue.enqueue(buildPacket((quint8)CtrlNewline, 0x00));
+    emitLog(QStringLiteral("[>] 换行：补发一条 0x22 空点帧（灰度 0x00）"));
     kickTimerIfNeeded();
     return true;
 }
 
-/* ============================ 配置包（0x33）============================ */
-
-/* 配置包载荷里的三个字段标签与填充字节 */
-static const quint8 kCfgTagX    = 0x44;   /* X 轴字段标签 */
-static const quint8 kCfgTagY    = 0x55;   /* Y 轴字段标签 */
-static const quint8 kCfgTagSpd  = 0x66;   /* 加工速度字段标签 */
-static const quint8 kCfgTagXOrg = 0x77;   /* X 轴作业原点字段标签 */
-static const quint8 kCfgTagYOrg = 0x88;   /* Y 轴作业原点字段标签 */
-static const quint8 kCfgFill    = 0xFF;   /* 预留位填充 */
+/* ============================ 配置字段应答（0x44 field 0xBB）============================ */
 
 /**
- * 生成配置包的 64 字节载荷。
+ * 组一条配置字段应答帧：{0x44, hi, lo, 0xBB}。
  *
- * 布局（包内偏移 = 整帧偏移 - 2）：
- *   0      1   0x44
- *   1-2    2   X（大端）            X 轴一行像素点
- *   3      1   0x55
- *   4-5    2   Y（大端）            Y 轴一列像素点
- *   6      1   0x66
- *   7      1   速度
- *   8      1   0x77
- *   9-10   2   X 作业原点（大端）
- *   11     1   0x88
- *   12-13  2   Y 作业原点（大端）
- *   14-63 50   0xFF
+ * field 取值与固件 configure.h 一致：
+ *   0x11 X 点数 / 0x22 Y 点数 / 0x33 速度 / 0x44 X 原点 / 0x55 Y 原点
  *
- * ★ 大端（高字节在前）是为了和 CRC 的字节序保持一致 —— 全包都是大端，
- *   固件读 X 就是 (buf[3] << 8) | buf[4]，不用为不同字段记两套顺序。
- *   若固件按小端读，把各字段的两个 append 顺序对调即可。
+ * ★ 16 位大端（高字节在前），与固件 `usart3_cmd_buf[1]<<8 | usart3_cmd_buf[2]` 对齐。
+ * ★ field 不认识时返回空 QByteArray —— 调用方据此报错，别静默发一帧垃圾。
  */
-QByteArray SerialIo::buildConfigPayload(int xPixels, int yPixels, int speed,
-                                        int xOrigin, int yOrigin)
+QByteArray SerialIo::buildConfigFieldFrame(quint8 field, int xPixels, int yPixels,
+                                           int speed, int xOrigin, int yOrigin)
 {
-    if (xPixels < 0)     { xPixels = 0; }
-    if (xPixels > 0xFFFF){ xPixels = 0xFFFF; }
-    if (yPixels < 0)     { yPixels = 0; }
-    if (yPixels > 0xFFFF){ yPixels = 0xFFFF; }
-    if (speed   < 0)     { speed = 0; }
-    if (speed   > 0xFF)  { speed = 0xFF; }
-    if (xOrigin < 0)     { xOrigin = 0; }
-    if (xOrigin > 0xFFFF){ xOrigin = 0xFFFF; }
-    if (yOrigin < 0)     { yOrigin = 0; }
-    if (yOrigin > 0xFFFF){ yOrigin = 0xFFFF; }
+    int v = 0;
+    switch (field)
+    {
+    case (quint8)CfgFieldX:       v = xPixels; break;
+    case (quint8)CfgFieldY:       v = yPixels; break;
+    case (quint8)CfgFieldSpeed:   v = speed;   break;
+    case (quint8)CfgFieldXOrigin: v = xOrigin; break;
+    case (quint8)CfgFieldYOrigin: v = yOrigin; break;
+    default:
+        return QByteArray();
+    }
 
-    QByteArray p;
-    p.reserve(kPixPerPkt);
+    if (v < 0)      { v = 0; }
+    if (v > 0xFFFF) { v = 0xFFFF; }
 
-    p.append((char)kCfgTagX);
-    p.append((char)((xPixels >> 8) & 0xFF));      /* X 高字节 */
-    p.append((char)(xPixels & 0xFF));             /* X 低字节 */
-
-    p.append((char)kCfgTagY);
-    p.append((char)((yPixels >> 8) & 0xFF));      /* Y 高字节 */
-    p.append((char)(yPixels & 0xFF));             /* Y 低字节 */
-
-    p.append((char)kCfgTagSpd);
-    p.append((char)(speed & 0xFF));
-
-    p.append((char)kCfgTagXOrg);
-    p.append((char)((xOrigin >> 8) & 0xFF));      /* X 作业原点 高字节 */
-    p.append((char)(xOrigin & 0xFF));             /* X 作业原点 低字节 */
-
-    p.append((char)kCfgTagYOrg);
-    p.append((char)((yOrigin >> 8) & 0xFF));      /* Y 作业原点 高字节 */
-    p.append((char)(yOrigin & 0xFF));             /* Y 作业原点 低字节 */
-
-    while (p.size() < kPixPerPkt)                 /* 补齐到 64 字节 */
-        p.append((char)kCfgFill);
-
-    return p;
+    QByteArray f;
+    f.reserve(4);
+    f.append((char)kCfgHead);
+    f.append((char)((v >> 8) & 0xFF));    /* 高字节 */
+    f.append((char)(v & 0xFF));           /* 低字节 */
+    f.append((char)kCfgTail);
+    return f;
 }
 
 void SerialIo::setConfigValues(int xPixels, int yPixels, int speed,
@@ -699,57 +652,57 @@ int SerialIo::cfgXOrigin() const { return m_cfgXOrigin; }
 int SerialIo::cfgYOrigin() const { return m_cfgYOrigin; }
 
 /**
- * 用当前 m_cfg* 值打包一个配置包并**直接写串口**。
+ * 把某个配置字段的应答帧**直接写串口**。
  *
- * ★ 不走 m_queue：配置包是单个独立包，塞进队列反而要额外处理"它在像素流里的位置"。
- *   直接写会排在**已经缓冲出去的字节之后**，语义上就是"紧接着发一个配置包"。
+ * ★ 不走 m_queue：应答是即时的（固件正卡在 while 里等这 4 个字节），
+ *   塞进队列会被前面的像素帧挡住，固件那边直接超时。
+ *   直接写会排在已经缓冲出去的字节之后，语义上就是"紧接着发"。
  */
-bool SerialIo::writeConfigPacket()
+bool SerialIo::writeConfigField(quint8 field)
 {
     if (!m_port->isOpen())
     {
-        emit errorOccurred(QStringLiteral("串口未打开，无法下发配置"));
+        emit errorOccurred(QStringLiteral("串口未打开，无法应答配置"));
         return false;
     }
 
-    const QByteArray payload = buildConfigPayload(m_cfgX, m_cfgY, m_cfgSpeed,
-                                                  m_cfgXOrigin, m_cfgYOrigin);
-    const QByteArray pkt     = buildPacket((quint8)CtrlConfig, payload);
+    const QByteArray f = buildConfigFieldFrame(field, m_cfgX, m_cfgY, m_cfgSpeed,
+                                               m_cfgXOrigin, m_cfgYOrigin);
+    if (f.isEmpty())
+    {
+        emitLog(QStringLiteral("[!] 固件要了一个未知的配置字段 0x%1，已忽略")
+                .arg(field, 2, 16, QChar('0')).toUpper());
+        return false;
+    }
 
-    const qint64 n = m_port->write(pkt);
+    const qint64 n = m_port->write(f);
     if (n <= 0)
     {
-        emit errorOccurred(QStringLiteral("配置包写入失败：%1").arg(m_port->errorString()));
+        emit errorOccurred(QStringLiteral("配置应答写入失败：%1").arg(m_port->errorString()));
         return false;
     }
     m_inFlight += n;
 
-    const quint16 crc = (quint16)(((quint8)pkt.at(66) << 8) | (quint8)pkt.at(67));
-
-    /* 把整包 hex 打出来：配置错了整幅图都会错位，值得让它可核对 */
+    /* 把 4 个字节打出来：配置错了整幅图都会错位，值得让它可核对 */
     QString hex;
-    for (int i = 0; i < pkt.size(); ++i)
-    {
-        if (i && (i % 16 == 0))
-            hex += QStringLiteral(" ");
-        hex += QStringLiteral("%1 ").arg((quint8)pkt.at(i), 2, 16, QChar('0')).toUpper();
-    }
+    for (int i = 0; i < f.size(); ++i)
+        hex += QStringLiteral("%1 ").arg((quint8)f.at(i), 2, 16, QChar('0')).toUpper();
 
-    emitLog(QStringLiteral("[>] 配置包已下发：X=%1 Y=%2 速度=%3 原点=(%4,%5)，CRC=0x%6")
-            .arg(m_cfgX).arg(m_cfgY).arg(m_cfgSpeed)
-            .arg(m_cfgXOrigin).arg(m_cfgYOrigin)
-            .arg(crc, 4, 16, QChar('0')).toUpper());
-    emit packetSent((int)CtrlConfig, kPixPerPkt, crc, pendingBytes());
-    emitLog(QStringLiteral("[>] 69 字节：%1").arg(hex.trimmed()));
+    emitLog(QStringLiteral("[>] 配置应答 field=0x%1 → %2（值 %3）")
+            .arg(field, 2, 16, QChar('0')).toUpper()
+            .arg(hex.trimmed())
+            .arg(((quint8)f.at(1) << 8) | (quint8)f.at(2)));
+    emit packetSent((int)field, 1, 0, pendingBytes());
     return true;
 }
 
 /**
- * 下发配置包（界面按钮走这里）。
+ * 手动把 5 个字段一次性答一遍（界面调试按钮走这里）。
  *
- * ★ 图像正在下发时**拒发**：这是保护手动误点。
- *   而固件主动发 0x55 0x55 0xAA 来要时不拦 —— 那是固件明确要求的，
- *   它自己知道当前处于什么状态（见 onReadyRead）。
+ * ★ 正常流程不需要它：固件在 BT_Send_Ctrl() 里自己逐项来要，
+ *   onReadyRead 收到 44 field BB 就自动应答。
+ *   这个函数只是方便调试时核对字节。
+ * ★ 图像正在下发时**拒发**：保护手动误点，别把像素流搅乱。
  */
 bool SerialIo::sendConfigPacket(int xPixels, int yPixels, int speed)
 {
@@ -760,14 +713,21 @@ bool SerialIo::sendConfigPacket(int xPixels, int yPixels, int speed)
     }
     if (isStreaming())
     {
-        emitLog(QStringLiteral("[!] 正在下发图像，配置包已拒绝 —— "
+        emitLog(QStringLiteral("[!] 正在下发图像，配置应答已拒绝 —— "
                                "请等图像发完或先点「中止」再下发配置"));
         return false;
     }
 
     /* 作业原点沿用界面上已经同步过来的值（onCfgValueChanged 随时在同步） */
     setConfigValues(xPixels, yPixels, speed, m_cfgXOrigin, m_cfgYOrigin);
-    return writeConfigPacket();
+
+    bool ok = true;
+    ok = writeConfigField((quint8)CfgFieldX)       && ok;
+    ok = writeConfigField((quint8)CfgFieldY)       && ok;
+    ok = writeConfigField((quint8)CfgFieldSpeed)   && ok;
+    ok = writeConfigField((quint8)CfgFieldXOrigin) && ok;
+    ok = writeConfigField((quint8)CfgFieldYOrigin) && ok;
+    return ok;
 }
 
 /* ============================ 流式推送 ============================ */
@@ -906,10 +866,16 @@ bool SerialIo::sendStart()
          它会把**此刻正在接收的**预填充包直接冲掉。
          （BT_Init() 里那 8 次循环更是每次都会 abort 一次。）
          等固件把 55 66 AA 处理完、RX 重新武装好，再喂就稳了。 */
-    if (m_echoDriven)
+    /* ★★ v2 下**不要**预填充：
+       固件 BT_Init() 是严格的"发一条 55 44 AA、收一条 4 字节帧"，
+       上位机任何主动发送都会插进这个序列里，被固件当成某个请求的应答，
+       导致之后整体错位。而主循环阶段固件手上已有 1024 条启动缓冲，
+       同样不需要预填充。所以默认 0，只有显式设过 >0 才走老路径。 */
+    if (m_echoDriven && (m_prefillCount > 0))
     {
-        emitLog(QStringLiteral("[>] 已下发启动命令，%1 ms 后预填充 %2 包"
-                               "（等固件处理完 55 66 AA 再喂，避免被其 RxStart 冲掉）")
+        emitLog(QStringLiteral("[!] 已下发启动命令，%1 ms 后预填充 %2 帧"
+                               "（v2 下预填充会打乱 BT_Init 的严格请求序列，"
+                               "除非确知固件能容忍，否则不要开）")
                 .arg(kPrefillDelayMs).arg(m_prefillCount));
         QTimer::singleShot(kPrefillDelayMs, this, SLOT(onPrefillTimeout()));
     }
@@ -921,6 +887,8 @@ void SerialIo::onPrefillTimeout()
 {
     if (!m_echoDriven)
         return;
+    if (m_prefillCount <= 0)
+        return;                     /* v2 默认不预填充 */
     if (m_queue.isEmpty())
     {
         emitLog(QStringLiteral("[!] 预填充时队列是空的，跳过"
@@ -967,33 +935,29 @@ void SerialIo::onHandshakeTimeout()
     const int left = m_queue.size();
 
     /* ★ 两种流控方式，超时含义完全不同，提示必须分开：
-         回显驱动 → 等的是固件吐回显(33 gg EE)，说明它没在雕（卡死/限位/没启动）
+         回显驱动 → 等的是固件吐回显(33 cmd gray CC)，说明它没在雕（卡死/限位/没启动）
          请求驱动 → 等的是固件发 55 44 AA，说明它没开口要数据 */
     if (m_echoDriven)
     {
-        /* ★ 把"已收到几条回传帧"打出来 —— 这是最关键的判别信息：
-             累计 0 条   → 固件一条都没发出来，根本没在画点（卡在 BT_Init / 没进主循环 / TIM2 没跑）
-             0 < 累计 < 64 → 固件在画，但还没画够一包，只是慢，不是死
-             累计 ≥ 64  → 不该超时，属于误报 */
+        /* ★ 把"已收到几条回显"打出来 —— 这是最关键的判别信息：
+             累计 0 条 → 固件一条都没发出来，根本没在画点
+                          （卡在 BT_Init / 没进主循环 / TIM2 没跑 / 限位触发）
+             累计 > 0  → 固件在画，只是这一拍慢了点，不是死 */
         const int got = m_reportCount;
-        const int need = m_echoPerPacket;
-        const int inThisPkt = got - m_pumpedReports;
 
-        emitLog(QStringLiteral("[!] 回显超时：%1 ms 内没有补货动作，剩 %2 包未发\n"
-                               "    已收到回传帧：%3 条（本包内已收 %4 / %5）\n"
-                               "    %6")
+        emitLog(QStringLiteral("[!] 回显超时：%1 ms 内没有补货动作，剩 %2 帧未发\n"
+                               "    已收到回显：%3 条（v2 是 1 条回显补 1 帧）\n"
+                               "    %4")
                 .arg(m_hsTimeoutMs).arg(left)
-                .arg(got).arg(inThisPkt).arg(need)
+                .arg(got)
                 .arg(got == 0
                      ? QStringLiteral(
                          "★ 累计 0 条 = 固件一条都没发出来，压根没在画点。\n"
-                         "      查：① 固件是否还在 BT_Init() 里等数据（Bluetooth.c 的 8 次 Send_Next 删了没）\n"
+                         "      查：① 固件是否卡在 BT_Init()（1024 次 Send_Next 没喂满）\n"
                          "          ② 是否真的进了主循环 —— TIM2 是在 waiting() 之后才启动的\n"
                          "          ③ TIM2 中断里 4 个限位开关任一有效会直接 return，步进全停\n"
-                         "          ④ 回传帧发送那几行（33 gg EE）是否真的开着")
-                     : (inThisPkt < need
-                        ? QStringLiteral("★ 固件在画，但本包还没满 —— 只是慢，不是死。可调大握手超时。")
-                        : QStringLiteral("★ 计数已够却没补货，属异常，检查队列是否为空。"))));
+                         "          ④ 回显帧那几行（33 cmd gray CC）是否真的开着")
+                     : QStringLiteral("★ 固件在画，只是这一拍慢了点。可调大握手超时。")));
     }
     else
     {
@@ -1040,37 +1004,40 @@ void SerialIo::onReadyRead()
 
     /* ---- 2. 按**首字节分派**的状态机解析：一个流里混着两种帧 ----
        ★ 为什么不能再"搜 55 xx AA"（这是本次改动的核心）：
-         固件每画完一个像素就回传一条 3 字节帧 33 gg EE。
+         固件每消费一个像素就回显一条 4 字节帧 33 cmd gray CC。
          灰度值 gg 是 0~255 任意值，连发的回传帧**跨帧拼凑**时很容易凑出
          "55 44 AA" 这种假请求帧；老解析器会在整个缓冲里搜这个序列，
          一旦命中就当成"取数据请求" → 上位机多发一包 → 握手错乱 → 雕刻中途卡死。
          （实测：256 个灰度值连发时，老解析器会解出大量假请求帧。）
 
          改成"按首字节分派 + 固定长度整体消费"后，两种帧各吃各的，互不干扰：
-             首字节 0x33 → 吃掉 3 字节，按回传帧校验（末字节必须 0xEE）
+             首字节 0x33 → 吃掉 4 字节，按回显帧校验（末字节必须 0xCC）
              首字节 0x55 → 吃掉 3 字节，按请求帧校验（末字节必须 0xAA）
 
        ★ 顺序必须保留：固件若连发「取数据 + 取配置」，
          按到达顺序处理才不会让它收到错的回应。 */
-    QVector<quint8> tokens;   /* ReqData / ReqCfg / InitTimeout / Ready */
+    QVector<quint8> tokens;      /* ReqData / ReqCfg / InitTimeout / Ready */
+    QVector<quint8> cfgFields;   /* 配置字段请求（44 field BB）的 field 序列 */
 
     while (!m_rxBuf.isEmpty())
     {
         const quint8 b0 = (quint8)m_rxBuf.at(0);
 
-        /* ---------- 回传帧：0x33 gg 0xEE 共 3 字节 ---------- */
+        /* ---------- 回显帧：0x33 cmd gray 0xCC 共 4 字节 ---------- */
         if (m_reportWatch && b0 == (quint8)ReportHead)
         {
             if (m_rxBuf.size() < ReportFrameBytes)
                 break;                              /* 还没收全，等下一批 */
 
-            const quint8 gg = (quint8)m_rxBuf.at(1);
-            const quint8 tt = (quint8)m_rxBuf.at(2);
+            const quint8 cmd = (quint8)m_rxBuf.at(1);
+            const quint8 gg  = (quint8)m_rxBuf.at(2);
+            const quint8 tt  = (quint8)m_rxBuf.at(3);
 
             if (tt == (quint8)ReportTail)
             {
                 const int seq = m_reportCount;      /* 第几个到达的点 */
                 ++m_reportCount;
+                Q_UNUSED(cmd);                      /* 行内/行尾只影响监看，暂不透出 */
                 emit pixelReported(seq, (int)gg);
                 m_rxBuf.remove(0, ReportFrameBytes);
                 continue;
@@ -1080,11 +1047,34 @@ void SerialIo::onReadyRead()
             ++m_reportDropped;
             if (mayLogReport())
             {
-                emitLog(QStringLiteral("[!] 回传帧帧尾不对（已丢弃 %1 条）：%2")
+                emitLog(QStringLiteral("[!] 回显帧帧尾不对（已丢弃 %1 条）：%2")
                         .arg(m_reportDropped)
                         .arg(hexOfBytes(m_rxBuf.left(ReportFrameBytes))));
             }
             m_rxBuf.remove(0, 1);
+            continue;
+        }
+
+        /* ---------- 配置字段请求：0x44 field 0xBB 共 3 字节 ----------
+           ★ 注意长度是 3，不是 4：应答才是 4 字节（44 hi lo BB）。
+             两者靠"收到什么"区分，不需要额外标记。 */
+        if (b0 == kCfgHead)
+        {
+            if (m_rxBuf.size() < 3)
+                break;
+
+            const quint8 field = (quint8)m_rxBuf.at(1);
+            const quint8 tt    = (quint8)m_rxBuf.at(2);
+
+            if (tt == kCfgTail)
+            {
+                cfgFields.append(field);
+                m_rxBuf.remove(0, 3);
+            }
+            else
+            {
+                m_rxBuf.remove(0, 1);   /* 不是完整请求帧：丢 1 字节重新对齐 */
+            }
             continue;
         }
 
@@ -1105,6 +1095,7 @@ void SerialIo::onReadyRead()
                 else if (b1 == (quint8)CtrlReqCfg)      which = (quint8)CtrlReqCfg;
                 else if (b1 == (quint8)CtrlInitTimeout) which = (quint8)CtrlInitTimeout;
                 else if (b1 == (quint8)CtrlReady)       which = (quint8)CtrlReady;
+                else if (b1 == (quint8)CtrlAgain)       which = (quint8)CtrlAgain;
                 else                                    known = false;
 
                 if (known)
@@ -1132,7 +1123,7 @@ void SerialIo::onReadyRead()
     /* ---- 2.5 回显驱动补货 ----
        ★ 位置很关键：必须放在下面那句「全是回传帧就 return」之前。
          新流控下固件不再发 55 44 AA，于是**绝大多数 onReadyRead 里 hit 都是 0**
-         （收到的全是 33 gg EE）。若把补货排在 return 之后，就永远轮不到补货，
+         （收到的全是 33 cmd gray CC）。若把补货排在 return 之后，就永远轮不到补货，
          链路会静悄悄饿死 —— 而且日志干干净净，极难排查。 */
     maybePumpByEcho();
 
@@ -1150,6 +1141,7 @@ void SerialIo::onReadyRead()
         {
             const quint8 c = (quint8)m_rxBuf.at(i);
             if (c == (quint8)kHead
+                || c == kCfgHead
                 || (m_reportWatch && c == (quint8)ReportHead))
             {
                 keepFrom = i;
@@ -1166,16 +1158,32 @@ void SerialIo::onReadyRead()
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     const bool   mayLog = (now - m_lastRxLogMs) > 500;
 
-    if (hit <= 0)
+    if (hit <= 0 && cfgFields.isEmpty())
     {
-        /* ★ 必须区分两种情况，否则回传数据会被误报成"链路坏了"：
+        /* ★ 必须区分三种情况，否则回显数据会被误报成"链路坏了"：
              (a) 本次收到的确实是垃圾 → 值得报警（排查校验位/波特率不匹配）
-             (b) 本次只收到了回传帧、没有请求帧 → 完全正常，别刷日志
-           判据：回传计数在这次调用里有没有增长。 */
+             (b) 本次只收到了回显帧、没有控制帧 → 完全正常，别刷日志
+             (c) 缓冲里还留着半帧 → 只是这次 readAll 没收全，等下一批
+           判据：回显计数有没有增长 + m_rxBuf 是不是空。 */
         if (m_reportCount != repCountBefore)
-            return;                     /* 全是回传帧，正常，不打扰用户 */
+            return;                     /* 全是回显帧，正常，不打扰用户 */
 
-        /* 收到东西了、但既不是请求帧也不是回传帧 —— 这条日志是排查
+        /* (c) 半帧待续：3 字节被拆成 1+2 两次到达时，第一次就会走到这里。
+           ★ 以前这里直接报"不是任何已知帧"，是误报 —— 会把真正的握手日志淹掉。 */
+        if (!m_rxBuf.isEmpty())
+        {
+            if (mayLog)
+            {
+                m_lastRxLogMs = now;
+                emitLog(QStringLiteral("[>] 收到 %1 字节，还没凑满一帧，继续等"
+                                       "（缓冲 %2 字节：%3）")
+                        .arg(chunk.size()).arg(m_rxBuf.size())
+                        .arg(hexOfBytes(m_rxBuf)));
+            }
+            return;
+        }
+
+        /* 收到东西了、但既不是控制帧也不是回显帧 —— 这条日志是排查
            "校验位/波特率不匹配"的第一手证据（那种情况下字节会到，但内容被解错）。 */
         if (mayLog)
         {
@@ -1186,8 +1194,10 @@ void SerialIo::onReadyRead()
                 hex += QString("%1 ").arg((quint8)chunk.at(i), 2, 16, QChar('0')).toUpper();
             if (chunk.size() > n)
                 hex += QStringLiteral("...");
-            emitLog(QStringLiteral("[!] 收到 %1 字节但不是任何已知帧"
-                                   "（期望 0x55 0x44 0xAA / 0x55 0x55 0xAA / 0x33 gg 0xEE）：%2")
+            emitLog(QStringLiteral("[!] 收到 %1 字节但一个帧都没解出来"
+                                   "（期望 55 xx AA / 44 field BB / 33 cmd gray CC）：%2\n"
+                                   "    ★ 如果这行反复出现且字节长得像 55 94 FD 这种，"
+                                   "就是两端校验位/波特率不一致。")
                     .arg(chunk.size()).arg(hex.trimmed()));
         }
         return;
@@ -1215,9 +1225,10 @@ void SerialIo::onReadyRead()
             hex += QString("%1 ").arg((quint8)chunk.at(i), 2, 16, QChar('0')).toUpper();
         if (chunk.size() > n)
             hex += QStringLiteral("...");
-        emitLog(QStringLiteral("[>] 收到 %1 个帧（取数据 %2 / 取配置 %3 / 固件超时 %4 / 就绪 %5）"
-                               "本次 %6 字节：%7")
-                .arg(hit).arg(nData).arg(nCfg).arg(nTmo).arg(nRdy)
+        emitLog(QStringLiteral("[>] 收到 %1 个控制帧 + %2 个配置字段（取数据 %3 / 取配置 %4 / "
+                               "固件超时 %5 / 就绪 %6）本次 %7 字节：%8")
+                .arg(hit).arg(cfgFields.size())
+                .arg(nData).arg(nCfg).arg(nTmo).arg(nRdy)
                 .arg(chunk.size()).arg(hex.trimmed()));
     }
 
@@ -1258,7 +1269,7 @@ void SerialIo::onReadyRead()
         const QString msg = QStringLiteral(
             "固件报错：蓝牙接收超时（板子 OLED 显示 BT_RX TIMEOUT）\n"
             "    含义：固件发出了取数据请求（0x55 0x44 0xAA），但在自己的超时窗口内\n"
-            "          没收到完整的 69 字节数据包。\n"
+            "          没收到完整的 4 字节数据帧。\n"
             "    原因：%1").arg(why);
 
         emitLog(QStringLiteral("第 %1 次收到固件超时上报（0x55 0x10 0xAA）")
@@ -1276,38 +1287,80 @@ void SerialIo::onReadyRead()
             continue;
 
         ++m_readyCount;
-        emitLog(QStringLiteral("固件就绪 #%1（55 77 AA）—— 板子已停在 waiting()，"
-                               "现在可以点「发送整幅图」；装载完会自动下发 55 66 AA 启动")
-                .arg(m_readyCount));
+        emitLog(QStringLiteral("固件就绪 #%1（55 77 AA，旧固件才有）—— 板子在等启动帧，"
+                               "请点「发送整幅图」").arg(m_readyCount));
         emit firmwareReady(m_readyCount);
+    }
+
+    /* ---- 6. 配置字段应答（44 field BB）—— 与模式无关，必须立刻回 ----
+       ★ 固件在 Send_x_all_point_rqs() 等函数里卡在 while 等 4 字节应答，
+         10 秒等不到就报 USART TIMEOUT。这是启动流程的必经步骤，
+         不能因为上位机处于自由模式就不理。 */
+    for (int k = 0; k < cfgFields.size(); ++k)
+    {
+        writeConfigField(cfgFields.at(k));
+    }
+
+    /* ---- 7. 固件要求重发上一帧（55 88 AA）→ 原样再发一次 ----
+       ★ 固件在 UR_ReceiveDataFrames() 里收错帧尾时会发这一帧，它的 while 只等
+         REPLY_TIMEOUT_MS*5（5 秒），必须立刻回。
+       ★ 重发**不算新帧**：sentPkts 不递增，否则进度条虚高、endImage 的完成判断会提前触发。 */
+    for (int k = 0; k < hit; ++k)
+    {
+        if (tokens.at(k) != (quint8)CtrlAgain)
+            continue;
+
+        ++m_againCount;
+        if (m_lastFrame.isEmpty())
+        {
+            emitLog(QStringLiteral("[!] 固件要求重发（55 88 AA），但手上没有上一帧 —— "
+                                   "队列还没发过任何数据"));
+            continue;
+        }
+
+        const qint64 n = m_port->write(m_lastFrame);
+        if (n > 0)
+        {
+            m_inFlight += n;
+            if ((m_againCount % 20) == 1)   /* 固件最多连发 255 次，限流避免刷屏 */
+                emitLog(QStringLiteral("[>] 固件要求重发上一帧 #%1（55 88 AA）→ "
+                                       "已重发 %2 字节").arg(m_againCount).arg(n));
+        }
+    }
+
+    /* ---- 8. 老固件的「请求配置」（55 55 AA）—— 只提示，绝不自动回起始帧 ----
+       ★★ 硬约束：启动帧（55 66 AA）只能由用户点「发送整幅图」时通过 sendStart() 发出。
+         固件一收到 55 66 AA 就会立刻去要数据，那一刻队列必须已经装载完毕；
+         如果在这里自动回，时序就由固件而不是用户决定，队列还空着也会被催货。
+       新固件已不发这一帧（改成 WatingStart 死等上位机），这里只为兼容旧固件保留提示。 */
+    for (int k = 0; k < hit; ++k)
+    {
+        if (tokens.at(k) != (quint8)CtrlReqCfg)
+            continue;
+
+        ++m_cfgReqCount;
+        emitLog(QStringLiteral("固件在等启动帧（收到旧式 55 55 AA）—— 请点「发送整幅图」；"
+                               "上位机不会自动发 55 66 AA"));
+        emit configRequestReceived(m_cfgReqCount);
     }
 
     if (m_mode != ModeHandshake)
     {
-        emitLog(QStringLiteral("[!] 当前是自由模式，请求已忽略（切到握手模式才会响应）"));
+        emitLog(QStringLiteral("[!] 当前是自由模式，取数据请求已忽略（切到握手模式才会响应）"));
         return;
     }
 
     for (int k = 0; k < hit; ++k)
     {
-        /* ---- 取配置：固件发 0x55 0x55 0xAA ---- */
-        if (tokens.at(k) == (quint8)CtrlReqCfg)
-        {
-            ++m_cfgReqCount;
-            /* ★ 不设 m_firstReqSeen：那个标志专指"固件要过像素数据"，
-               用来决定握手超时表何时起，不能被配置请求误触发。
-               （否则固件只要过配置、一直不要图，就会误报"握手超时"。） */
-            emitLog(QStringLiteral("[>] 固件请求配置 #%1 → 下发 0x33 配置包"
-                                   "（X=%2 Y=%3 速度=%4 原点=(%5,%6)）")
-                    .arg(m_cfgReqCount).arg(m_cfgX).arg(m_cfgY).arg(m_cfgSpeed)
-                    .arg(m_cfgXOrigin).arg(m_cfgYOrigin));
-            emit configRequestReceived(m_cfgReqCount);
-            /* 固件主动要的，此时不拦（哪怕是下发途中）—— 它自己知道在干什么 */
-            writeConfigPacket();
+        /* ---- 取数据：固件发 0x55 0x44 0xAA ----
+           ★★ 必须只认 CtrlReqData。tokens 里还混着配置请求(0x44)、重发请求(0x88)、
+             旧式就绪(0x77) 等，它们在上面第 6/7/8 步已经处理完了。
+             不判类型的话，每一条都会被当成"要一帧"，成倍多发数据：
+             新握手里队列已经有 1024 帧，5 条配置请求就会白送 5 帧出去，
+             固件的数据流从第一个字节起就错位。 */
+        if (tokens.at(k) != (quint8)CtrlReqData)
             continue;
-        }
 
-        /* ---- 取数据：固件发 0x55 0x44 0xAA ---- */
         ++m_reqCount;
         m_firstReqSeen = true;
 
@@ -1445,12 +1498,18 @@ void SerialIo::onPortError(int err)
     if (e == QSerialPort::NoError)
         return;
 
-    /* 校验/帧错误会持续刷，限流 */
+    /* 校验/帧错误会持续刷，限流。这两个变量只有 Qt5 的两个 case 用得到，
+       Qt6 下别声明，否则 -Wall 会报 unused。 */
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     const bool mayLog = (now - m_lastRxLogMs) > 500;
+#endif
 
     switch (e)
     {
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+    /* Qt6 把 ParityError / FramingError 从 SerialPortError 里删了（驱动不再单独上报这两种），
+       所以只在 Qt5 下编译这两支。Qt6 下这类错误会落到 UnknownError。 */
     case QSerialPort::ParityError:
         if (mayLog)
         {
@@ -1467,9 +1526,10 @@ void SerialIo::onPortError(int err)
         {
             m_lastRxLogMs = now;
             emitLog(QStringLiteral("[!] 帧错误：停止位或波特率与固件不一致"
-                                   "（上位机 115200 / 8 / 奇 / 1）。"));
+                                   "（上位机 115200 / 8 / 无校验 / 1）。"));
         }
         break;
+#endif
 
     case QSerialPort::ResourceError:
         emit errorOccurred(QStringLiteral("串口异常：被拔出或不可用（%1）")
@@ -1528,12 +1588,10 @@ void SerialIo::waitQueueDrain()
 /**
  * 开一幅图。
  *
- * 行宽可任意 —— 帧里的 64 点是**帧内固定**的，跟一行多少点无关：
- *     · 行内连续的点按 64 切；最后一个不满 64 的包用 0x00 补齐并置 0x22
- *     · 因为 64 是 8/4/2/1 的公倍数，行边界必然正好落在包边界上，
- *       所以「一包恰好属于一行（或其行尾）」这个性质恒成立，
- *       固件只看控制位就能数行，不需要额外的换行包。
- * 行宽 ≤ 64 时，每行正好一包，行为与"换行单独一包"完全一致。
+ * v2 一帧一个点，所以：
+ *     · 一行 width 个点 = width 条 4 字节帧，行尾那个点打 0x22
+ *     · 行宽可以是任意值，不需要按 64 对齐、也不用补 0x00
+ *     · m_totalPkts 就是 width * height（总点数 = 总帧数）
  */
 void SerialIo::beginImage(int width, int height, bool bidi)
 {
@@ -1571,30 +1629,25 @@ void SerialIo::beginImage(int width, int height, bool bidi)
        回传计数是按"第几个到达的点"累加的，跨图不清会让新图的补货错位。 */
     resetReportStats();
 
-    emitLog(QStringLiteral("[>] 开始下发 %1 x %2，共 %3 行 / %4 包，模式=%5")
+    emitLog(QStringLiteral("[>] 开始下发 %1 x %2，共 %3 行 / %4 点（帧），模式=%5")
             .arg(width).arg(height).arg(height).arg(m_totalPkts)
             .arg(m_echoDriven
-                 ? QStringLiteral("回显驱动(每行 %1 条回显 → 补 %2 包)")
-                       .arg(m_rowPixels).arg(m_rowPackets)
-                 : QStringLiteral("握手(等 0x55 0x44 0xAA)")));
+                 ? QStringLiteral("回显驱动(1 条回显 → 补 1 帧)")
+                 : QStringLiteral("请求驱动(等 0x55 0x44 0xAA)")));
 
-    /* ★ 把换算比讲清楚 —— 这是判断"为什么图窄了会全白"的关键数字 */
+    /* v2 一帧一点，回显:补货 = 1:1，不再有"每行亏几包"的换算问题 */
     if (m_echoDriven && (m_rowPixels > 0))
     {
-        const double naive = (double)m_rowPixels / (double)m_echoPerPacket;   /* 旧算法每行补多少 */
-        const double lack  = (double)m_rowPackets - naive;                    /* 每行亏几包 */
-        emitLog(QStringLiteral("[>] 补货换算：固件每行发 %1 条回传帧、消耗 %2 包"
-                               "（若按固定 %3 条补 1 包，每行只能补 %4 包，"
-                               "每行亏 %5 包 → 亏空 %6%）")
-                .arg(m_rowPixels).arg(m_rowPackets).arg(m_echoPerPacket)
-                .arg(naive, 0, 'f', 2)
-                .arg(lack, 0, 'f', 2)
-                .arg((lack / (double)m_rowPackets) * 100.0, 0, 'f', 1));
+        emitLog(QStringLiteral("[>] 补货换算：每行 %1 点 = %1 条回显 = %1 帧，1:1")
+                .arg(m_rowPixels));
     }
 }
 
 /**
  * 喂一整行灰度（scanLine 长度至少 width 字节）。
+ *
+ * ★ v2 一帧一个点：一行 width 个点 → width 条 4 字节帧，行尾那个点打 0x22。
+ *   所以行宽不再需要按 64 对齐，也不用补 0x00 —— 有多少点就发多少帧。
  *
  * 弓字形在这里生效：奇数行倒序 —— 固件按"数据顺序 = 运动顺序"切激光强度，
  * 来回扫描时奇数行物理上是从右往左走的，不在这里倒序整幅图就会拉花。
@@ -1607,39 +1660,20 @@ void SerialIo::feedRow(const uchar *scanLine, int width)
         return;
 
     const bool rev = m_bidi && ((m_rowIndex & 1) != 0);
-    const int  pktsPerRow = (width + kPixPerPkt - 1) / kPixPerPkt;
 
-    int col = 0;
-    for (int p = 0; p < pktsPerRow; ++p)
+    for (int c = 0; c < width; ++c)
     {
-        QByteArray chunk;
-        chunk.reserve(kPixPerPkt);
+        const int    sx   = rev ? (width - 1 - c) : c;   /* 按扫描顺序取源列 */
+        const quint8 gray = (quint8)scanLine[sx];
+        const bool   last = (c == width - 1);
 
-        const bool lastPkt = (p == pktsPerRow - 1);
-        const int  take    = lastPkt ? (width - col) : kPixPerPkt;
-
-        for (int k = 0; k < take; ++k)
-        {
-            const int c = col + k;
-            const int sx = rev ? (width - 1 - c) : c;   /* 按扫描顺序取源列 */
-            chunk.append((char)scanLine[sx]);
-        }
-        /* 行尾不足 64：用 0x00 补齐。
-           0x00 = 完全不出光，补在行尾等于空走 64-remain 个点，
-           不会在纸上留痕，也不会把"不出光"和"出光0"混淆。 */
-        while (chunk.size() < kPixPerPkt)
-            chunk.append((char)0x00);
-
-        /* 一行里的最后那个包 = 行边界 → 0x22；行内的包 → 0x11。
-           行宽恰好是 64 的整数倍时，每行最后一包也是满的，
-           此时 0x22 是**唯一**的行边界信号 —— 固件必须靠它推进 y。 */
-        m_queue.enqueue(buildPacket(lastPkt ? (quint8)CtrlNewline
-                                           : (quint8)CtrlData, chunk));
-
-        col += take;
+        /* 一行最后一个点 = 行边界 → cmd 0x22；行内的点 → 0x11。
+           固件自己按 x.cur_point >= x.all_point 换行，cmd 只用于回显监看。 */
+        m_queue.enqueue(buildPacket(last ? (quint8)CtrlNewline
+                                        : (quint8)CtrlData, gray));
 
         kickTimerIfNeeded();
-        if ((p & 0x0F) == 0x0F)
+        if ((c & 0xFF) == 0xFF)          /* 每 256 点让队列喘口气 */
             waitQueueDrain();
     }
 
@@ -1785,6 +1819,8 @@ bool SerialIo::pumpOne()
         return false;
 
     const QByteArray pkt = m_queue.dequeue();
+    /* ★ 留一份副本：固件收错帧尾会发 55 88 AA 要求重发，手上必须有上一帧 */
+    m_lastFrame = pkt;
     const qint64 n = m_port->write(pkt);
     if (n <= 0)
     {
@@ -1795,16 +1831,14 @@ bool SerialIo::pumpOne()
         emitLog(QStringLiteral("[!] 单次写入不完整：%1/%2 字节").arg(n).arg(pkt.size()));
     m_inFlight += n;
 
-    const quint8  ctrl = (pkt.size() >= 2)  ? (quint8)pkt.at(1)  : 0;
-    const quint16 crc  = (pkt.size() >= 68) ? (quint16)(((quint8)pkt.at(66) << 8)
-                                                       | (quint8)pkt.at(67)) : 0;
+    const quint8 ctrl = (pkt.size() >= 2) ? (quint8)pkt.at(1) : 0;
     ++m_sentPkts;
     if (ctrl == (quint8)CtrlNewline)
         ++m_sentRows;
 
     m_lastWriteMs = QDateTime::currentMSecsSinceEpoch();
 
-    emit packetSent((int)ctrl, kPixPerPkt, crc, pendingBytes());
+    emit packetSent((int)ctrl, kPixPerPkt, 0, pendingBytes());
     emit streamProgress(m_sentPkts, m_totalPkts, m_sentRows, m_imgH);
     return true;
 }
