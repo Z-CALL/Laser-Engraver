@@ -109,7 +109,7 @@ void SerialIo::prefillPackets()
     int sent = 0;
     for (int i = 0; i < m_prefillCount; ++i)
     {
-        if (m_queue.isEmpty())
+        if ((pendingPackets() == 0))
             break;
         if (!pumpOne())
             break;
@@ -133,7 +133,7 @@ void SerialIo::prefillPackets()
 
     /* 起超时哨兵：等固件吐回显。雕刻一包约 64×3ms ≈ 192ms，
        远小于默认 3000ms 的窗口，正常情况下不会误报。 */
-    if (m_hsTimeoutMs > 0 && !m_queue.isEmpty())
+    if (m_hsTimeoutMs > 0 && !(pendingPackets() == 0))
         m_hsTimer->start(m_hsTimeoutMs);
 }
 
@@ -146,57 +146,15 @@ void SerialIo::prefillPackets()
  */
 void SerialIo::maybePumpByEcho()
 {
-    if (!m_echoDriven)
-        return;
-    if (m_mode != ModeHandshake)
-        return;
-    if (m_queue.isEmpty())
-        return;
-
-    /* 本次新增了多少条回传帧 */
-    const int newReports = m_reportCount - m_pumpedReports;
-    if (newReports <= 0)
-        return;
-    m_pumpedReports = m_reportCount;      /* 基准推进 */
-
-    /* ★★ 精确换算（本次修掉的核心 bug）
-         固件画完一整行 = 发 m_rowPixels 条回传帧 = 消耗 m_rowPackets 包。
-         所以每来一条回传帧就累加 m_rowPackets，攒够 m_rowPixels 补一包。
-
-         对比「固定每 64 条补 1 包」的旧算法：
-           474 宽：实际每行需 8 包，旧法只补 7.4  → 每行亏 0.6，亏空  7.4%
-           200 宽：实际每行需 4 包，旧法只补 3.1  → 每行亏 0.9，亏空 21.9%
-         缓冲区只有 8 包深，200 的图不到 10 行就饿死 → 读到陈旧数据 → 全白。 */
-    const int perRowPixels  = (m_rowPixels  > 0) ? m_rowPixels  : m_echoPerPacket;
-    const int perRowPackets = (m_rowPackets > 0) ? m_rowPackets : 1;
-
-    m_echoAccum += newReports * perRowPackets;
-
-    while (m_echoAccum >= perRowPixels)
-    {
-        if (m_queue.isEmpty())
-            break;
-        if (!pumpOne())
-            break;
-        m_echoAccum -= perRowPixels;
-        ++m_hsSent;
-
-        /* 补货路径 (b)：按实际行数补货。
-           ★ 限流：雕刻时这条每秒会走几次，不限流会刷爆日志窗口。 */
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if ((now - m_lastRxLogMs) > 500)
-        {
-            m_lastRxLogMs = now;
-            emitLog(QStringLiteral("[>] 回传帧累计到一行(%1 条) → 补 %2 包"
-                                   "（路径 b：回显计数；已收 %3 条，已发 %4 / %5 包）")
-                    .arg(perRowPixels).arg(perRowPackets)
-                    .arg(m_reportCount).arg(m_sentPkts).arg(m_totalPkts));
-        }
+    if (!m_streamActive || !m_echoDriven || !isHandshake()) return;
+    const bool progressed = m_pumpedReports < m_reportCount;
+    while (m_pumpedReports < m_reportCount) {
+        ++m_pumpedReports;
+        if (pendingPackets() > 0 && !pumpOne()) return;
     }
-
-    /* 续上哨兵：继续等下一批回显 */
-    if (!m_queue.isEmpty() && (m_hsTimeoutMs > 0))
+    if (progressed && m_streamActive && m_hsTimeoutMs > 0)
         m_hsTimer->start(m_hsTimeoutMs);
+    maybeFinishHandshake();
 }
 
 /**
@@ -477,14 +435,20 @@ bool SerialIo::open(const QString &portName)
 
 void SerialIo::close()
 {
+    const bool active = m_streamActive;
     m_timer->stop();
     m_hsTimer->stop();
-    if (m_port->isOpen())
+    if (isOpen())
     {
         m_port->close();
         emitLog(QStringLiteral("[>] 串口已关闭"));
     }
     m_port->setPortName(QString());
+    m_streamActive = false;
+    m_waitStart = m_firmwareReady = false;
+    m_pendingWrite.clear();
+    m_sourceImage = QImage();
+    m_expectedReports.clear();
     m_queue.clear();
     m_rxBuf.clear();
     m_inFlight = 0;
@@ -494,6 +458,7 @@ void SerialIo::close()
     m_hsSent   = 0;
     m_finished = false;
     m_state    = QStringLiteral("未打开");
+    if (active) emit streamFinished(true);
     emit closed();
 }
 
@@ -547,7 +512,7 @@ QByteArray SerialIo::buildPacket(quint8 ctrl, quint8 gray) const
 
 bool SerialIo::sendPacket(quint8 ctrl, quint8 gray)
 {
-    if (!m_port->isOpen())
+    if (!isOpen())
     {
         emit errorOccurred(QStringLiteral("串口未打开，无法发送"));
         return false;
@@ -571,12 +536,13 @@ bool SerialIo::sendPacket(quint8 ctrl, quint8 gray)
  */
 bool SerialIo::sendNewline()
 {
-    if (!m_port->isOpen())
+    if (!isOpen())
     {
         emit errorOccurred(QStringLiteral("串口未打开，无法换行"));
         return false;
     }
 
+    if (!m_sourceImage.isNull()) return false;
     if (!m_queue.isEmpty())
     {
         QByteArray &last = m_queue.last();
@@ -660,7 +626,7 @@ int SerialIo::cfgYOrigin() const { return m_cfgYOrigin; }
  */
 bool SerialIo::writeConfigField(quint8 field)
 {
-    if (!m_port->isOpen())
+    if (!isOpen())
     {
         emit errorOccurred(QStringLiteral("串口未打开，无法应答配置"));
         return false;
@@ -675,13 +641,12 @@ bool SerialIo::writeConfigField(quint8 field)
         return false;
     }
 
-    const qint64 n = m_port->write(f);
+    const qint64 n = writeFrame(f);
     if (n <= 0)
     {
         emit errorOccurred(QStringLiteral("配置应答写入失败：%1").arg(m_port->errorString()));
         return false;
     }
-    m_inFlight += n;
 
     /* 把 4 个字节打出来：配置错了整幅图都会错位，值得让它可核对 */
     QString hex;
@@ -706,7 +671,7 @@ bool SerialIo::writeConfigField(quint8 field)
  */
 bool SerialIo::sendConfigPacket(int xPixels, int yPixels, int speed)
 {
-    if (!m_port->isOpen())
+    if (!isOpen())
     {
         emit errorOccurred(QStringLiteral("串口未打开，无法下发配置"));
         return false;
@@ -734,11 +699,13 @@ bool SerialIo::sendConfigPacket(int xPixels, int yPixels, int speed)
 
 int SerialIo::pendingBytes() const
 {
-    return (int)((qint64)m_queue.size() * kPktBytes + m_inFlight);
+    return int(qMin<qint64>(2147483647LL,
+        qint64(pendingPackets()) * kPktBytes + m_inFlight + m_pendingWrite.size()));
 }
 
 int SerialIo::pendingPackets() const
 {
+    if (!m_sourceImage.isNull()) return qMax(0, m_totalPkts - m_sentPkts);
     return m_queue.size();
 }
 
@@ -756,7 +723,7 @@ void SerialIo::setMode(Mode m)
            已经写在路上的字节不管它（就那么几十字节，吃完自然停）。 */
         m_timer->stop();
         emitLog(QStringLiteral("[>] 发送模式：握手（等固件 0x55 0x44 0xAA，来一个发一包）"));
-        if (!m_queue.isEmpty())
+        if (!(pendingPackets() == 0))
             emitLog(QStringLiteral("[>] 队列里有 %1 包待发，等固件来要").arg(m_queue.size()));
     }
     else
@@ -839,47 +806,12 @@ QByteArray SerialIo::startFrame()
  */
 bool SerialIo::sendStart()
 {
-    if (!m_port->isOpen())
-    {
-        emit errorOccurred(QStringLiteral("串口未打开，无法下发启动命令"));
-        return false;
-    }
-
-    const QByteArray pkt = startFrame();
-    const qint64 n = m_port->write(pkt);
-    if (n <= 0)
-    {
-        emit errorOccurred(QStringLiteral("启动命令写入失败：%1").arg(m_port->errorString()));
-        return false;
-    }
-
-    emitLog(QStringLiteral("已下发启动命令 55 66 AA —— 固件将开始取数据（队列 %1 包）")
-            .arg(m_queue.size()));
-
-    /* ★ 回显驱动模式下必须主动预填充：
-         固件已经不再发 55 44 AA 了，它永远不会开口要第一包。
-         这里不喂，它一进主循环就只能拿 RX_data 里的陈旧数据去雕。
-
-       ★★ 为什么要延迟一拍（约 120ms）而不是立刻发：
-         固件在 waiting() 里收到 55 66 AA 之后会调 USART3_RxStart()，
-         而那个函数开头就是 HAL_DMA_Abort(&hdma_usart3_rx) ——
-         它会把**此刻正在接收的**预填充包直接冲掉。
-         （BT_Init() 里那 8 次循环更是每次都会 abort 一次。）
-         等固件把 55 66 AA 处理完、RX 重新武装好，再喂就稳了。 */
-    /* ★★ v2 下**不要**预填充：
-       固件 BT_Init() 是严格的"发一条 55 44 AA、收一条 4 字节帧"，
-       上位机任何主动发送都会插进这个序列里，被固件当成某个请求的应答，
-       导致之后整体错位。而主循环阶段固件手上已有 1024 条启动缓冲，
-       同样不需要预填充。所以默认 0，只有显式设过 >0 才走老路径。 */
-    if (m_echoDriven && (m_prefillCount > 0))
-    {
-        emitLog(QStringLiteral("[!] 已下发启动命令，%1 ms 后预填充 %2 帧"
-                               "（v2 下预填充会打乱 BT_Init 的严格请求序列，"
-                               "除非确知固件能容忍，否则不要开）")
-                .arg(kPrefillDelayMs).arg(m_prefillCount));
-        QTimer::singleShot(kPrefillDelayMs, this, SLOT(onPrefillTimeout()));
-    }
-
+    if (!isOpen() || !m_streamActive) return false;
+    const QByteArray frame = startFrame();
+    if (writeFrame(frame) != frame.size()) return false;
+    m_waitStart = false;
+    m_firmwareReady = false;
+    emitLog(QStringLiteral("已发送启动命令，等待配置、定位和缓冲预填"));
     return true;
 }
 
@@ -889,7 +821,7 @@ void SerialIo::onPrefillTimeout()
         return;
     if (m_prefillCount <= 0)
         return;                     /* v2 默认不预填充 */
-    if (m_queue.isEmpty())
+    if ((pendingPackets() == 0))
     {
         emitLog(QStringLiteral("[!] 预填充时队列是空的，跳过"
                                "（可能已中止，或还没点「发送整幅图」）"));
@@ -927,45 +859,11 @@ int SerialIo::handshakeSentCount() const
  */
 void SerialIo::onHandshakeTimeout()
 {
-    if (m_mode != ModeHandshake)
-        return;
-    if (m_queue.isEmpty() && (m_inFlight <= 0))
-        return;                       /* 发完了，不是超时 */
-
-    const int left = m_queue.size();
-
-    /* ★ 两种流控方式，超时含义完全不同，提示必须分开：
-         回显驱动 → 等的是固件吐回显(33 cmd gray CC)，说明它没在雕（卡死/限位/没启动）
-         请求驱动 → 等的是固件发 55 44 AA，说明它没开口要数据 */
-    if (m_echoDriven)
-    {
-        /* ★ 把"已收到几条回显"打出来 —— 这是最关键的判别信息：
-             累计 0 条 → 固件一条都没发出来，根本没在画点
-                          （卡在 BT_Init / 没进主循环 / TIM2 没跑 / 限位触发）
-             累计 > 0  → 固件在画，只是这一拍慢了点，不是死 */
-        const int got = m_reportCount;
-
-        emitLog(QStringLiteral("[!] 回显超时：%1 ms 内没有补货动作，剩 %2 帧未发\n"
-                               "    已收到回显：%3 条（v2 是 1 条回显补 1 帧）\n"
-                               "    %4")
-                .arg(m_hsTimeoutMs).arg(left)
-                .arg(got)
-                .arg(got == 0
-                     ? QStringLiteral(
-                         "★ 累计 0 条 = 固件一条都没发出来，压根没在画点。\n"
-                         "      查：① 固件是否卡在 BT_Init()（1024 次 Send_Next 没喂满）\n"
-                         "          ② 是否真的进了主循环 —— TIM2 是在 waiting() 之后才启动的\n"
-                         "          ③ TIM2 中断里 4 个限位开关任一有效会直接 return，步进全停\n"
-                         "          ④ 回显帧那几行（33 cmd gray CC）是否真的开着")
-                     : QStringLiteral("★ 固件在画，只是这一拍慢了点。可调大握手超时。")));
-    }
-    else
-    {
-        emitLog(QStringLiteral("[!] 握手超时：%1 ms 没收到 0x55 0x44 0xAA（取数据），剩 %2 包未发")
-                .arg(m_hsTimeoutMs).arg(left));
-    }
-
-    m_timer->stop();
+    if (!m_streamActive || !isHandshake()) return;
+    const int left = pendingPackets();
+    emitLog(QStringLiteral("蓝牙通信超时：已下发 %1/%2 点，完成回传 %3 点")
+            .arg(m_sentPkts).arg(m_totalPkts).arg(m_reportCount));
+    abortStream();
     emit handshakeTimedOut(m_hsTimeoutMs, left);
 }
 
@@ -984,7 +882,11 @@ void SerialIo::onHandshakeTimeout()
  */
 void SerialIo::onReadyRead()
 {
-    const QByteArray chunk = m_port->readAll();
+    processIncoming(m_port->readAll());
+}
+
+void SerialIo::processIncoming(const QByteArray &chunk)
+{
     if (chunk.isEmpty())
         return;
 
@@ -1024,7 +926,7 @@ void SerialIo::onReadyRead()
         const quint8 b0 = (quint8)m_rxBuf.at(0);
 
         /* ---------- 回显帧：0x33 cmd gray 0xCC 共 4 字节 ---------- */
-        if (m_reportWatch && b0 == (quint8)ReportHead)
+        if ((m_reportWatch || m_streamActive) && b0 == (quint8)ReportHead)
         {
             if (m_rxBuf.size() < ReportFrameBytes)
                 break;                              /* 还没收全，等下一批 */
@@ -1035,6 +937,17 @@ void SerialIo::onReadyRead()
 
             if (tt == (quint8)ReportTail)
             {
+                if (m_streamActive) {
+                    if (m_expectedReports.isEmpty() ||
+                        quint8(m_expectedReports.head().at(1)) != cmd ||
+                        quint8(m_expectedReports.head().at(2)) != gg) {
+                        emit errorOccurred(QStringLiteral("回传点与已下发数据不一致，任务停止"));
+                        abortStream();
+                        m_rxBuf.clear();
+                        return;
+                    }
+                    m_expectedReports.dequeue();
+                }
                 const int seq = m_reportCount;      /* 第几个到达的点 */
                 ++m_reportCount;
                 Q_UNUSED(cmd);                      /* 行内/行尾只影响监看，暂不透出 */
@@ -1045,6 +958,12 @@ void SerialIo::onReadyRead()
 
             /* 帧尾不对：只丢这 1 个字节，让后面的 0x33 有机会重新对齐 */
             ++m_reportDropped;
+            if (m_streamActive) {
+                emit errorOccurred(QStringLiteral("蓝牙回传帧格式错误，任务停止"));
+                abortStream();
+                m_rxBuf.clear();
+                return;
+            }
             if (mayLogReport())
             {
                 emitLog(QStringLiteral("[!] 回显帧帧尾不对（已丢弃 %1 条）：%2")
@@ -1125,7 +1044,7 @@ void SerialIo::onReadyRead()
          新流控下固件不再发 55 44 AA，于是**绝大多数 onReadyRead 里 hit 都是 0**
          （收到的全是 33 cmd gray CC）。若把补货排在 return 之后，就永远轮不到补货，
          链路会静悄悄饿死 —— 而且日志干干净净，极难排查。 */
-    maybePumpByEcho();
+    if (!tokens.contains(quint8(CtrlInitTimeout))) maybePumpByEcho();
 
     const int hit = tokens.size();
 
@@ -1243,40 +1162,13 @@ void SerialIo::onReadyRead()
 
         ++m_fwErrCount;
 
-        QString why;
-        if (m_totalPkts == 0)
-        {
-            why = QStringLiteral(
-                "上位机还没装载任何像素数据（没点「发送整幅图」）。\n"
-                "    正确顺序：① 打开串口  →  ② 点「发送整幅图」装载队列  →  ③ 再复位板子。\n"
-                "    固件在 main() 开头就开始要数据，晚一步点就必然超时。");
-        }
-        else if (m_queue.isEmpty() && (m_sentPkts > 0))
-        {
-            why = QStringLiteral("整幅图已经发完了（共下发 %1 包），固件还在继续要数据。")
-                  .arg(m_sentPkts);
-        }
-        else
-        {
-            why = QStringLiteral(
-                "队列里还有 %1 包没发出去，但固件没等到。\n"
-                "    检查：串口写入是否失败、线路是否受干扰、固件的接收超时窗口是否太短。")
-                  .arg(m_queue.size());
-        }
-
-        /* 注意：emitLog 的正文**不要自带 [>] / [!] 前缀** ——
-           界面侧的 logMsg() 会统一加，自带了就会打成 "[>] [>] xxx"。 */
-        const QString msg = QStringLiteral(
-            "固件报错：蓝牙接收超时（板子 OLED 显示 BT_RX TIMEOUT）\n"
-            "    含义：固件发出了取数据请求（0x55 0x44 0xAA），但在自己的超时窗口内\n"
-            "          没收到完整的 4 字节数据帧。\n"
-            "    原因：%1").arg(why);
-
-        emitLog(QStringLiteral("第 %1 次收到固件超时上报（0x55 0x10 0xAA）")
-                .arg(m_fwErrCount));
-        emitLog(msg);
-        emit firmwareError((int)CtrlInitTimeout, msg);
+        emitLog(QStringLiteral("设备错误 #%1（55 10 AA）：请检查收包格式、断流超时、定位和限位；"
+                               "已下发 %2/%3 点，完成回传 %4 点")
+                .arg(m_fwErrCount).arg(m_sentPkts).arg(m_totalPkts).arg(m_reportCount));
+        if (m_streamActive) abortStream();
+        emit firmwareError((int)CtrlInitTimeout, QStringLiteral("设备已停止：收包错误、断流超时、定位失败或触发限位"));
     }
+    if (tokens.contains(quint8(CtrlInitTimeout))) return;
 
     /* ---- 5. 固件就绪通知（帧 55 77 AA）：与模式无关，先处理 ----
        固件在 waiting() 里发这一帧报告"我准备好了"，然后就在等上位机的 55 66 AA。
@@ -1286,9 +1178,13 @@ void SerialIo::onReadyRead()
         if (tokens.at(k) != (quint8)CtrlReady)
             continue;
 
+        if (!m_streamActive || m_waitStart) {
+            m_firmwareReady = true;
+            if (m_waitStart && m_streamActive) sendStart();
+        }
         ++m_readyCount;
-        emitLog(QStringLiteral("固件就绪 #%1（55 77 AA，旧固件才有）—— 板子在等启动帧，"
-                               "请点「发送整幅图」").arg(m_readyCount));
+        emitLog(QStringLiteral("设备就绪 #%1（55 77 AA），已装载的任务会自动启动")
+                .arg(m_readyCount));
         emit firmwareReady(m_readyCount);
     }
 
@@ -1298,35 +1194,17 @@ void SerialIo::onReadyRead()
          不能因为上位机处于自由模式就不理。 */
     for (int k = 0; k < cfgFields.size(); ++k)
     {
-        writeConfigField(cfgFields.at(k));
+        if (m_streamActive) {
+            ++m_cfgReqCount;
+            writeConfigField(cfgFields.at(k));
+        }
     }
 
     /* ---- 7. 固件要求重发上一帧（55 88 AA）→ 原样再发一次 ----
        ★ 固件在 UR_ReceiveDataFrames() 里收错帧尾时会发这一帧，它的 while 只等
          REPLY_TIMEOUT_MS*5（5 秒），必须立刻回。
        ★ 重发**不算新帧**：sentPkts 不递增，否则进度条虚高、endImage 的完成判断会提前触发。 */
-    for (int k = 0; k < hit; ++k)
-    {
-        if (tokens.at(k) != (quint8)CtrlAgain)
-            continue;
-
-        ++m_againCount;
-        if (m_lastFrame.isEmpty())
-        {
-            emitLog(QStringLiteral("[!] 固件要求重发（55 88 AA），但手上没有上一帧 —— "
-                                   "队列还没发过任何数据"));
-            continue;
-        }
-
-        const qint64 n = m_port->write(m_lastFrame);
-        if (n > 0)
-        {
-            m_inFlight += n;
-            if ((m_againCount % 20) == 1)   /* 固件最多连发 255 次，限流避免刷屏 */
-                emitLog(QStringLiteral("[>] 固件要求重发上一帧 #%1（55 88 AA）→ "
-                                       "已重发 %2 字节").arg(m_againCount).arg(n));
-        }
-    }
+    /* 55 88 AA is intentionally ignored: no reliable frame identity in v2. */
 
     /* ---- 8. 老固件的「请求配置」（55 55 AA）—— 只提示，绝不自动回起始帧 ----
        ★★ 硬约束：启动帧（55 66 AA）只能由用户点「发送整幅图」时通过 sendStart() 发出。
@@ -1361,6 +1239,7 @@ void SerialIo::onReadyRead()
         if (tokens.at(k) != (quint8)CtrlReqData)
             continue;
 
+        if (!m_streamActive || m_reportCount > 0) continue;
         ++m_reqCount;
         m_firstReqSeen = true;
 
@@ -1371,7 +1250,7 @@ void SerialIo::onReadyRead()
            稳定雕刻阶段靠 (b) 按实际消耗速度背压补货。
            两条路都通向同一个 pumpOne()，谁先到谁先发。 */
 
-        if (m_queue.isEmpty())
+        if ((pendingPackets() == 0))
         {
             /* 固件来要，但上位机手里没货。两种可能：
                (a) 整幅图已发完，固件多要了；
@@ -1399,24 +1278,17 @@ void SerialIo::onReadyRead()
                                    "（路径 a：Next 请求；已收回传帧 %2 条）")
                     .arg(m_reqCount).arg(m_reportCount));
         }
-        emit requestReceived(m_reqCount, m_queue.size());
+        emit requestReceived(m_reqCount, pendingPackets());
     }
 
     /* 刚发完一包，给固件留出消化时间；哨兵等它下次来要。
        ★ 只在**队列里还有像素包**时才起表：
          队列空了就没什么可等的了（最后一个包在路上由 onBytesWritten 收尾）。
          这样"固件只来要配置、一直不要图"的场景不会被误判成握手超时。 */
-    if (!m_queue.isEmpty())
-    {
-        if (m_hsTimeoutMs > 0)
-            m_hsTimer->start(m_hsTimeoutMs);
-    }
-    else
-    {
-        m_hsTimer->stop();
-        if (m_inFlight <= 0)
-            finishHandshake(false);
-    }
+    if (m_streamActive && m_firstReqSeen && m_hsTimeoutMs > 0 &&
+        tokens.contains(quint8(CtrlReqData)))
+        m_hsTimer->start(m_hsTimeoutMs);
+    maybeFinishHandshake();
 }
 
 /**
@@ -1428,14 +1300,16 @@ void SerialIo::onReadyRead()
  */
 void SerialIo::finishHandshake(bool aborted)
 {
-    if (m_finished)
-        return;
+    if (m_finished) return;
     m_finished = true;
-
+    m_streamActive = false;
+    m_waitStart = false;
+    m_timer->stop();
     m_hsTimer->stop();
-    emitLog(QStringLiteral("[>] 握手下发完成：固件共请求 %1 次，下发 %2 包 / 预期 %3 包%4")
-            .arg(m_reqCount).arg(m_sentPkts).arg(m_totalPkts)
-            .arg(aborted ? QStringLiteral("（已中止）") : QString()));
+    m_sourceImage = QImage();
+    emitLog(QStringLiteral("任务%1：下发 %2 点，完成回传 %3/%4 点")
+            .arg(aborted ? QStringLiteral("中止") : QStringLiteral("完成"))
+            .arg(m_sentPkts).arg(m_reportCount).arg(m_totalPkts));
     emit streamFinished(aborted);
 }
 
@@ -1535,8 +1409,7 @@ void SerialIo::onPortError(int err)
         emit errorOccurred(QStringLiteral("串口异常：被拔出或不可用（%1）")
                            .arg(m_port->errorString()));
         m_state = QStringLiteral("串口异常掉线");
-        m_timer->stop();
-        m_hsTimer->stop();
+        close();
         break;
 
     case QSerialPort::DeviceNotFoundError:
@@ -1569,7 +1442,7 @@ void SerialIo::waitQueueDrain()
     if (hs)
         m_hsTimer->stop();
 
-    while (m_port->isOpen() && !m_aborted && (pendingBytes() > kLowWater))
+    while (isOpen() && !m_aborted && (pendingBytes() > kLowWater))
     {
         m_port->waitForBytesWritten(10);
         QCoreApplication::processEvents();
@@ -1579,7 +1452,7 @@ void SerialIo::waitQueueDrain()
        ★ 必须加 m_firstReqSeen 这个门槛：本函数在 feedRow 里、**第一个请求到来之前**
        就会被调用（大图灌队列时）。若此时就起表，"用户还在按固件启动键"这几秒
        会被误判成握手超时。没收到过请求，等待就该是无限的。 */
-    if (hs && m_firstReqSeen && !m_aborted && !m_queue.isEmpty() && (m_hsTimeoutMs > 0))
+    if (hs && m_firstReqSeen && !m_aborted && !(pendingPackets() == 0) && (m_hsTimeoutMs > 0))
         m_hsTimer->start(m_hsTimeoutMs);
 }
 
@@ -1595,6 +1468,12 @@ void SerialIo::waitQueueDrain()
  */
 void SerialIo::beginImage(int width, int height, bool bidi)
 {
+    m_queue.clear();
+    m_sourceImage = QImage();
+    m_expectedReports.clear();
+    m_streamActive = true;
+    m_waitStart = false;
+    m_cfgReqCount = 0;
     m_imgW     = width;
     m_imgH     = height;
     m_bidi     = bidi;
@@ -1654,7 +1533,7 @@ void SerialIo::beginImage(int width, int height, bool bidi)
  */
 void SerialIo::feedRow(const uchar *scanLine, int width)
 {
-    if (!m_port->isOpen() || !scanLine || (width <= 0) || m_aborted)
+    if (!isOpen() || !scanLine || (width <= 0) || m_aborted)
         return;
     if (m_rowIndex >= m_imgH)
         return;
@@ -1685,109 +1564,68 @@ void SerialIo::feedRow(const uchar *scanLine, int width)
 /** 结束一幅图：排空队列，触发完成信号。 */
 void SerialIo::endImage()
 {
-    if (!m_port->isOpen())
-        return;
-
-    const bool aborted = m_aborted;
-
-    if (isHandshake() && !aborted)
-    {
-        /* 握手模式：活干完没有不由上位机说了算 —— 队列只在固件来要时才减。
-           这里不能"等队列空"（固件跑飞就死等），只把手上这一包冲完就交差，
-           剩下的交给 0x44 继续推。真正的结束判据是队列空 + 无在写。 */
-        m_port->waitForBytesWritten(200);
-        QCoreApplication::processEvents();
-
-        if (!m_queue.isEmpty())
-        {
-            emitLog(QStringLiteral("[>] 数据已装载 %1 包，现在等固件发 0x55 0x44 0xAA 来取")
-                    .arg(m_queue.size()));
-            emitLog(QStringLiteral("[!] 注意：此时上位机不会主动发任何东西，"
-                                   "固件不发请求就一直等（无超时）"));
-            /* ★ 这里**故意不启动** hsTimer：
-               用户很可能先点了发送、再去按固件那边启动，中间几秒很正常。
-               等第一个请求真的来了（说明固件活着且在说话），再开始掐表。 */
-            return;                       /* 不 emit streamFinished，等取完 */
-        }
-    }
-    else
-    {
-        while (m_port->isOpen() && !m_aborted
-               && ((!m_queue.isEmpty()) || (m_inFlight > 0)))
-        {
-            m_port->waitForBytesWritten(100);
-            QCoreApplication::processEvents();
-        }
-    }
-
-    /* 队列已空 + 无在写 → 真的发完了 */
-    m_hsTimer->stop();
-    emitLog(QStringLiteral("[>] 下发结束：已排入 %1 包 / 预期 %2 包%3")
-            .arg(m_sentPkts).arg(m_totalPkts)
-            .arg(aborted ? QStringLiteral("（已中止）") : QString()));
-    emit streamFinished(aborted);
+    if (isHandshake()) return;
+    kickTimerIfNeeded();
 }
 
 /** 一次性推完（小图方便用；大图请 beginImage + feedRow 逐行推，UI 才有机会刷新）。 */
 void SerialIo::startStream(const QImage &gray, int rowWidth, bool bidi)
 {
-    if (!m_port->isOpen())
-    {
-        emit errorOccurred(QStringLiteral("串口未打开，无法下发图像"));
+    if (!isOpen() || gray.isNull() || rowWidth != gray.width()) {
+        emit errorOccurred(QStringLiteral("串口未打开或图像无效"));
         return;
     }
-    if (gray.isNull() || (rowWidth <= 0))
-    {
-        emit errorOccurred(QStringLiteral("灰度图或行宽无效"));
+    if (m_streamActive) return;
+    const qint64 points = qint64(gray.width()) * gray.height();
+    if (gray.width() > 65535 || gray.height() > 65535 || points > 2147483647LL) {
+        emit errorOccurred(QStringLiteral("图像尺寸超出协议范围"));
         return;
     }
-
     beginImage(gray.width(), gray.height(), bidi);
-    for (int y = 0; y < gray.height(); ++y)
-    {
-        if (m_aborted || !m_port->isOpen())
-            break;
-        feedRow(gray.constScanLine(y), gray.width());
+    m_sourceImage = gray;
+    m_cfgX = gray.width();
+    m_cfgY = gray.height();
+    if (isHandshake()) {
+        m_waitStart = true;
+        if (m_firmwareReady) sendStart();
+        else emitLog(QStringLiteral("等待设备回零并就绪，收到就绪通知后自动启动"));
+    } else {
+        kickTimerIfNeeded();
     }
-    endImage();
 }
 
 void SerialIo::stopStream()
 {
-    if (m_timer->isActive())
-        m_timer->stop();
-    m_hsTimer->stop();
-    emitLog(QStringLiteral("[>] 已停止发送（队列剩余 %1 包）").arg(m_queue.size()));
+    abortStream();
 }
 
 void SerialIo::abortStream()
 {
+    const bool active = m_streamActive;
     m_aborted = true;
-    if (m_timer->isActive())
-        m_timer->stop();
+    m_waitStart = false;
+    m_firmwareReady = false;
+    m_timer->stop();
     m_hsTimer->stop();
     m_queue.clear();
-    m_inFlight  = 0;
-    m_rxBuf.clear();
-    m_rowIndex  = 0;
-    m_sentRows  = 0;
-    m_sentPkts  = 0;
-    m_totalPkts = 0;
-    m_reqCount  = 0;
-    m_hsSent    = 0;
-    m_finished  = true;              /* 阻止 onBytesWritten 再触发完成 */
-    emitLog(QStringLiteral("[>] 已中止并清空队列"));
-    emit streamFinished(true);
+    m_sourceImage = QImage();
+    m_expectedReports.clear();
+    /* Preserve any partially accepted frame before appending abort, so the
+       downstream byte stream stays framed. At most a small window is queued. */
+    if (active && isOpen()) {
+        QByteArray stop;
+        stop.append(char(0x55)); stop.append(char(0x99)); stop.append(char(0xAA));
+        writeFrame(stop);
+    }
+    m_streamActive = false;
+    m_finished = true;
+    emitLog(QStringLiteral("已中止任务，并向设备发送停止命令"));
+    if (active) emit streamFinished(true);
 }
 
 bool SerialIo::isStreaming() const
 {
-    if (isHandshake())
-    {
-        /* 握手模式：队列里还有货 或 有包在路上，就算"还在发" */
-        return (!m_queue.isEmpty() || (m_inFlight > 0)) && !m_finished;
-    }
-    return (m_timer->isActive() && !m_queue.isEmpty());
+    return m_streamActive;
 }
 
 /* ============================ 节拍 ============================ */
@@ -1795,9 +1633,9 @@ bool SerialIo::isStreaming() const
 /** 只负责"有活干才让定时器跑"这一个判断，避免握手模式下空转刷包。 */
 void SerialIo::kickTimerIfNeeded()
 {
-    if (!m_port->isOpen())
+    if (!isOpen())
         return;
-    if (m_queue.isEmpty())
+    if ((pendingPackets() == 0))
         return;
     /* 握手模式：节拍由 0x44 驱动，这里绝不自己启动定时器 */
     if (isHandshake())
@@ -1815,37 +1653,25 @@ void SerialIo::kickTimerIfNeeded()
  */
 bool SerialIo::pumpOne()
 {
-    if (!m_port->isOpen() || m_queue.isEmpty())
-        return false;
-
-    const QByteArray pkt = m_queue.dequeue();
-    /* ★ 留一份副本：固件收错帧尾会发 55 88 AA 要求重发，手上必须有上一帧 */
+    if (!isOpen() || !m_streamActive || pendingPackets() == 0) return false;
+    const bool queued = !m_queue.isEmpty();
+    const QByteArray pkt = queued ? m_queue.head() : imagePacket(m_sentPkts);
+    if (pkt.size() != kPktBytes || writeFrame(pkt) != pkt.size()) return false;
+    if (queued) m_queue.dequeue();
     m_lastFrame = pkt;
-    const qint64 n = m_port->write(pkt);
-    if (n <= 0)
-    {
-        emit errorOccurred(QStringLiteral("写入失败：%1").arg(m_port->errorString()));
-        return false;
-    }
-    if (n < pkt.size())
-        emitLog(QStringLiteral("[!] 单次写入不完整：%1/%2 字节").arg(n).arg(pkt.size()));
-    m_inFlight += n;
-
-    const quint8 ctrl = (pkt.size() >= 2) ? (quint8)pkt.at(1) : 0;
+    m_expectedReports.enqueue(pkt);
     ++m_sentPkts;
-    if (ctrl == (quint8)CtrlNewline)
-        ++m_sentRows;
-
+    const quint8 ctrl = quint8(pkt.at(1));
+    if (ctrl == CtrlNewline) ++m_sentRows;
     m_lastWriteMs = QDateTime::currentMSecsSinceEpoch();
-
-    emit packetSent((int)ctrl, kPixPerPkt, 0, pendingBytes());
+    emit packetSent(int(ctrl), 1, 0, pendingBytes());
     emit streamProgress(m_sentPkts, m_totalPkts, m_sentRows, m_imgH);
     return true;
 }
 
 void SerialIo::onTimerTick()
 {
-    if (!m_port->isOpen())
+    if (!isOpen())
     {
         m_timer->stop();
         return;
@@ -1862,12 +1688,12 @@ void SerialIo::onTimerTick()
     if (m_inFlight > (qint64)kPktBytes)
         return;
 
-    if (m_queue.isEmpty())
+    if ((pendingPackets() == 0))
     {
         m_timer->stop();
         emitLog(QStringLiteral("[>] 队列已发空，共 %1 包").arg(m_sentPkts));
         emit streamProgress(m_sentPkts, m_totalPkts, m_sentRows, m_imgH);
-        emit streamFinished(false);
+        maybeFinishHandshake();
         return;
     }
 
@@ -1876,14 +1702,59 @@ void SerialIo::onTimerTick()
 
 void SerialIo::onBytesWritten(qint64 n)
 {
-    m_inFlight -= n;
-    if (m_inFlight < 0)
-        m_inFlight = 0;
+    m_inFlight = qMax<qint64>(0, m_inFlight - n);
+    if (!flushWrites()) return;
+    maybeFinishHandshake();
+}
 
-    /* 握手模式：最后一包吐完 = 整幅图真的发完了 */
-    if (isHandshake() && !m_finished && m_queue.isEmpty() && (m_inFlight <= 0)
-        && (m_sentPkts > 0) && (m_totalPkts > 0) && (m_sentPkts >= m_totalPkts))
-    {
-        finishHandshake(false);
+
+qint64 SerialIo::writeToPort(const QByteArray &bytes) { return m_port->write(bytes); }
+
+bool SerialIo::flushWrites()
+{
+    if (m_pendingWrite.isEmpty()) return true;
+    if (!isOpen()) return false;
+    const qint64 n = writeToPort(m_pendingWrite);
+    if (n < 0) {
+        m_pendingWrite.clear();
+        m_streamActive = false;
+        m_timer->stop(); m_hsTimer->stop();
+        emit errorOccurred(QStringLiteral("串口写入失败，任务停止"));
+        finishHandshake(true);
+        return false;
     }
+    m_pendingWrite.remove(0, int(n));
+    m_inFlight += n;
+    if (!m_pendingWrite.isEmpty() && m_inFlight == 0 && !m_writeRetryPending) {
+        m_writeRetryPending = true;
+        QTimer::singleShot(10, this, [this]() {
+            m_writeRetryPending = false;
+            if (flushWrites()) maybeFinishHandshake();
+        });
+    }
+    return true;
+}
+
+qint64 SerialIo::writeFrame(const QByteArray &frame)
+{
+    if (!isOpen()) return -1;
+    m_pendingWrite.append(frame);
+    return flushWrites() ? frame.size() : -1;
+}
+
+QByteArray SerialIo::imagePacket(int index) const
+{
+    if (m_sourceImage.isNull() || index < 0 || index >= m_totalPkts) return QByteArray();
+    const int y = index / m_imgW, c = index % m_imgW;
+    const int x = m_bidi && (y & 1) ? m_imgW - 1 - c : c;
+    return buildPacket(c == m_imgW - 1 ? CtrlNewline : CtrlData,
+                       m_sourceImage.constScanLine(y)[x]);
+}
+
+void SerialIo::maybeFinishHandshake()
+{
+    if (m_streamActive && m_sentPkts == m_totalPkts && m_totalPkts > 0 &&
+        m_expectedReports.isEmpty() && m_pendingWrite.isEmpty() && m_inFlight <= 0 &&
+        (!isHandshake() || m_reportCount == m_totalPkts))
+        finishHandshake(false);
 }

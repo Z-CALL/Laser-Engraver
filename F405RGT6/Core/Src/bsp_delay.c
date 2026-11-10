@@ -5,73 +5,126 @@
 static uint32_t s_cpu_freq_mhz = 168U;
 static uint8_t  s_delay_inited = 0U;
 
-static alarm_node alarmGather[DELAY_QUEUE_SIZE] = {NULL, 0, 0, 0, 0, 0, NULL, NULL};
+#if TIME_DELAY
+
+static alarm_node alarmGather[DELAY_QUEUE_SIZE] = {0};
 uint8_t alarm[DELAY_QUEUE_SIZE] = {0};
-alarm_node* curDealy = &alarmGather[0];
+static alarm_node delay_First_Node;
+static alarm_node* delayFirstNode = &delay_First_Node;
+alarm_node* curDelay;
 
 
-uint8_t Creat_alarm_V1(uint32_t time){
+void BSP_DelayInit(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+    s_cpu_freq_mhz = HAL_RCC_GetHCLKFreq() / 1000000U;
+    if (s_cpu_freq_mhz == 0U)
+    {
+        s_cpu_freq_mhz = 168U;
+    }
+
+	*delayFirstNode = (alarm_node){NULL, 0, 0, 0, 0, 0xFFFFFFFF, NULL};
+	curDelay = NULL;
+    s_delay_inited = 1U;
+}
+
+int8_t Creat_alarm(uint32_t time){
 
 	uint8_t index = 0;
     alarm_node* pos = &alarmGather[index];
     while(pos->lock == 1){
 		index++;
+		if(index >= DELAY_QUEUE_SIZE){
+			return -1;
+		}
 		pos = &alarmGather[index];
     }
-	pos->time = time;
-	
-	
-    alarm_node* cur = curDealy;
-    while(cur->time <= time && cur->lock == 1 && cur != NULL){
-        cur = cur->next;
-    }
-	if(cur->lock == 0){
-		pos->front =NULL;
-	}else{
-		pos->front = cur->front;
-		pos->front->next = pos;
-	}
-    if(cur->lock == 1 && cur != NULL){
-		cur->front = pos;
-        pos->next = cur;
-    }
-    else
-    {
-        pos->next = NULL;
-    }
 	pos->lock = 1;
-    pos->time = time;
-    pos->DWT_start = DWT->CYCCNT;
-    pos->DWT_time_ticks = time * s_cpu_freq_mhz;
-    pos->alarm = (uint8_t*)malloc(sizeof(uint8_t));
-    *pos->alarm = 0;
+	pos->id = index;
+    pos->start = DWT->CYCCNT;
+    pos->ticks = time * s_cpu_freq_mhz;
+	pos->end = pos->start + pos->ticks;
+
+	alarm_node* cur = delayFirstNode->next;
+	alarm_node* lastNode = NULL;
+	if(cur == NULL){
+		delayFirstNode->next = pos;
+		pos->front = delayFirstNode;
+		pos->next = NULL;
+		curDelay = pos;
+	}else{
+		while(cur != NULL && cur->lock == 1 && (int32_t)(pos->end - cur->end) >= 0){
+			lastNode = cur;
+			cur = cur->next;
+		}
+		if(cur != NULL && cur->lock == 1){
+			pos->front = cur->front;
+			pos->front->next = pos;
+			cur->front = pos;
+			pos->next = cur;
+		}
+		else
+		{
+			pos->front = lastNode;
+			lastNode->next = pos;
+			pos->next = NULL;
+		}
+
+        curDelay = delayFirstNode->next;
+
+	}
 
     return pos->id;
 }
 
-void delay_till_V1(void){
-    if (s_delay_inited == 0U)
-    {
-        BSP_DelayInit();
-    }
+void delay_till(void){
 
-	if ((DWT->CYCCNT - curDealy->DWT_start) >= curDealy->DWT_time_ticks)
+	if ((curDelay != NULL) && (DWT->CYCCNT - curDelay->start) >= curDelay->ticks)
 	{
-		alarm[curDealy->id] = 1;
-		if(curDealy->next != NULL){
-			curDealy = curDealy->next;
+		alarm[curDelay->id] = 1;
+		if(curDelay->next != NULL){
+			curDelay->next->front = delayFirstNode;
+			delayFirstNode->next = curDelay->next;
 		}else{
-			curDealy = &alarmGather[0];
+			curDelay->front->next = NULL;
 		}
+		curDelay = curDelay->next;
 	}
-	
+
     return;
 }
 
+int8_t Realase_Node(uint8_t delayId){
+	if(delayId < DELAY_QUEUE_SIZE){
+		alarm[delayId] = 0;
+		alarmGather[delayId] = (alarm_node){NULL, 0, 0, 0, 0, 0, NULL};
+		return 1;
+	}else{
+		return -1;
+	}
+}
 
+uint8_t BSP_DelayUs(uint32_t us){
+    int8_t id = Creat_alarm(us);
+    if (id < 0) {
+        return 1;
+    }
 
-alarm_node delay_list = {NULL, 0, 0, 0, NULL, NULL};
+    while(alarm[id] == 0){
+        delay_till();
+    }
+
+    Realase_Node(id);
+	return 0;
+}
+
+#else
 clock_alarm clock;
+
 void BSP_DelayInit(void)
 {
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -109,42 +162,8 @@ void BSP_DelayUs(uint32_t us)
 
     while ((DWT->CYCCNT - start_cycle) < need_cycle)
     {
-        
-    }
-}
 
-uint8_t* Creat_alarm(uint32_t time){
-
-    alarm_node* prev = &delay_list;
-    alarm_node* cur = delay_list.next;
-    while(cur != NULL && cur->time <= time){
-        prev = cur;
-        cur = cur->next;
     }
-    alarm_node* b = (alarm_node*)malloc(sizeof(alarm_node));
-    if(b == NULL)
-        goto error_malloc;
-    prev->next = b;
-    b->front = prev;
-    if(cur != NULL){
-        cur->front = b;
-        b->next = cur;
-    }
-    else
-    {
-        b->next = NULL;
-    }
-    b->time = time;
-    b->DWT_start = DWT->CYCCNT;
-    b->DWT_time_ticks = time * s_cpu_freq_mhz;
-    b->alarm = (uint8_t*)malloc(sizeof(uint8_t));
-    *b->alarm = 0;
-
-    return b->alarm;
-
-error_malloc:
-    free(b);
-    return NULL;
 }
 
 void set_delay_time(uint64_t us_time){
@@ -162,52 +181,25 @@ void set_delay_time(uint64_t us_time){
     }
     return;
 }
-
-#if TIME_DELAY
-
 void delay_till(void){
     if (s_delay_inited == 0U)
     {
         BSP_DelayInit();
     }
 
-    if(delay_list.next != NULL){
-        if ((DWT->CYCCNT - delay_list.next->DWT_start) >= delay_list.next->DWT_time_ticks)
-        {
-            *delay_list.next->alarm = 1;
-            if(delay_list.next->next != NULL){
-                delay_list.next = delay_list.next->next;
-                free(delay_list.next->front);
-                delay_list.next->front = &delay_list;
-            }else{
-                free(delay_list.next);
-                delay_list.next = NULL;
-            }
-        }
+    if ((DWT->CYCCNT - clock.start_time) < clock.delay_ticks)
+    {
+        clock.start_lock = 1;
+    }else{
+    clock.start_lock = 0;
+    clock.alarm = 1;
+    laser_close();
     }
     return;
 }
-
-#else
-
- void delay_till(void){
-     if (s_delay_inited == 0U)
-     {
-         BSP_DelayInit();
-     }
-
-     if ((DWT->CYCCNT - clock.start_time) < clock.delay_ticks)
-     {
-         clock.start_lock = 1;
-     }else{
-        clock.start_lock = 0;
-        clock.alarm = 1;
-		laser_close();
-     }
-     return;
- }
-
 #endif
+
+
 
 void BSP_DelayMs(uint32_t ms)
 {

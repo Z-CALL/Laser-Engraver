@@ -1,9 +1,10 @@
 #ifndef __BLUETOOTH_H
 #define __BLUETOOTH_H
 
-void Send_Next();
-void Send_Again();
-void Send_USART_TIMEOUT();
-int8_t WatingStart();
+#include <stdint.h>
+
+/* Main-loop protocol engine and TIM2 pixel-boundary gate. */
+void BT_Run(void);
+uint8_t BT_MotionReady(void);
 
 #endif

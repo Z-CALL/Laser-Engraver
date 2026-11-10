@@ -114,6 +114,7 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 .build-verify/
+.build-bt/
 
 # uic 输出目录（见 Jiguang.pro 的 UI_DIR）
 generated/

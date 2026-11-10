@@ -239,7 +239,7 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     hdma_usart3_rx.Init.MemInc = DMA_MINC_ENABLE;
     hdma_usart3_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
     hdma_usart3_rx.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
-    hdma_usart3_rx.Init.Mode = DMA_NORMAL;
+    hdma_usart3_rx.Init.Mode = DMA_CIRCULAR;
     hdma_usart3_rx.Init.Priority = DMA_PRIORITY_LOW;
     hdma_usart3_rx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
     if (HAL_DMA_Init(&hdma_usart3_rx) != HAL_OK)
@@ -380,95 +380,133 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
 
 /* USER CODE BEGIN 1 */
 
-/* ============================================================================
- *  蓝牙串口(USART3) —— 单缓冲 + 主循环手动收 / 手动发
- * ============================================================================
- *
- *  数据流（收）：
- *      上位机 -> 蓝牙 -> USART3_DR -> DMA1_Stream1 -> usart3_cmd_buf[] -> 主循环解析
- *                                       (硬件搬运)       (本文件)          (main.c)
- *
- *  数据流（发）：
- *      主循环 -> 任意缓冲区 -> DMA1_Stream3 -> USART3_DR -> 蓝牙 -> 上位机
- *
- *  为什么用单缓冲 + 手动轮询，而不是硬件双缓冲：
- *      双方按"请求/应答"工作 —— 主循环发 3 字节控制信号，上位机回 67 字节。
- *      DMA 的传输长度就设成一帧的长度(USART3_CMD_BUF_SIZE)，收满即 NDTR==0，
- *      这本身就是一个确定的帧边界，且背靠背连发也不会粘包；
- *      总线空闲(IDLE)那条路则用来兼容更短的帧。
- *      硬件双缓冲的 HT/TC 只在"填满一半 / 填满一整块"时通知 CPU，短包永远凑不满，
- *      反而收不到；而且双缓冲必须靠中断配合，单缓冲轮询全程不占用中断。
- *
- *  约定：
- *      USART3_RxStart()  武装一轮接收。收完必须重新调用，否则只收得到一批就停。
- *      USART3_RxPoll()   主循环里问"这帧好了没"，返回本次收到的字节数（0=还没好）。
- *      USART3_SendDMA()  异步发出、立即返回；上一包没发完时会被直接丢弃。
- * ==========================================================================*/
-
+/* USART3: continuous circular RX and a main-loop-owned TX queue.
+ * Copy outgoing frames: the caller may reuse its buffer immediately.
+ * No RX restart or IDLE boundary is needed between protocol frames.
+ */
 uint8_t usart3_cmd_buf[USART3_CMD_BUF_SIZE];
+#define USART3_TX_SLOTS 32U
+#define USART3_TX_BYTES 8U
+static uint8_t tx_data[USART3_TX_SLOTS][USART3_TX_BYTES];
+static uint8_t tx_len[USART3_TX_SLOTS];
+static uint16_t tx_read, tx_write, tx_count;
+static uint8_t tx_active, rx_started, uart_fault;
+static uint16_t rx_last, rx_read, rx_available;
 
-/* 手动武装一轮接收（DMA 目标地址直接就是指令缓冲区） */
 HAL_StatusTypeDef USART3_RxStart(void)
 {
-  (void)HAL_DMA_Abort(&hdma_usart3_rx);       /* 复位，NDTR 归位 */
-  hdma_usart3_rx.State = HAL_DMA_STATE_READY;
-
-  if (HAL_DMA_Start(&hdma_usart3_rx,           /* 纯轮询 → 用不带 IT 的 Start */
-                    (uint32_t)&USART3->DR,
-                    (uint32_t)usart3_cmd_buf,
-                    USART3_CMD_BUF_SIZE) != HAL_OK)
-  {
-    return HAL_ERROR;
-  }
-
-  __HAL_UART_CLEAR_OREFLAG(&huart3);           /* 不清溢出，重开必崩 */
-  ATOMIC_SET_BIT(huart3.Instance->CR3, USART_CR3_DMAR);
-  return HAL_OK;
+    if (rx_started) return HAL_OK;
+    rx_last = rx_read = rx_available = 0U;
+    uart_fault = 0U;
+    __HAL_UART_CLEAR_OREFLAG(&huart3);
+    if (HAL_DMA_Start(&hdma_usart3_rx, (uint32_t)&USART3->DR,
+                      (uint32_t)usart3_cmd_buf, USART3_CMD_BUF_SIZE) != HAL_OK)
+        return HAL_ERROR;
+    rx_started = 1U;
+    ATOMIC_SET_BIT(USART3->CR3, USART_CR3_DMAR);
+    return HAL_OK;
 }
 
 void USART3_StopReceiveDMA(void)
 {
-  ATOMIC_CLEAR_BIT(huart3.Instance->CR3, USART_CR3_DMAR);
-  (void)HAL_DMA_Abort(&hdma_usart3_rx);
+    ATOMIC_CLEAR_BIT(USART3->CR3, USART_CR3_DMAR);
+    (void)HAL_DMA_Abort(&hdma_usart3_rx);
+    rx_started = 0U;
 }
 
-/* 主循环里问：这帧收完没有？收完返回字节数，没收完返回 0 */
 uint16_t USART3_RxPoll(void)
 {
-  if (__HAL_UART_GET_FLAG(&huart3, UART_FLAG_IDLE) != RESET)   /* 总线空闲 = 一帧结束 */
-  {
-    __HAL_UART_CLEAR_IDLEFLAG(&huart3);
-    return (uint16_t)(USART3_CMD_BUF_SIZE - __HAL_DMA_GET_COUNTER(&hdma_usart3_rx));
-  }
-
-  if (__HAL_DMA_GET_COUNTER(&hdma_usart3_rx) == 0U)            /* 写满了也算一帧，防卡死 */
-  {
-    return USART3_CMD_BUF_SIZE;
-  }
-
-  return 0U;
-}
-
-/* 手动 DMA 发送 */
-void USART3_SendDMA(const uint8_t *buf, uint16_t len)
-{    
-	hdma_usart3_tx.XferCpltCallback     = NULL;
-    hdma_usart3_tx.XferHalfCpltCallback = NULL;
-    hdma_usart3_tx.XferErrorCallback    = NULL;
-
-    ATOMIC_CLEAR_BIT(USART3->CR3, USART_CR3_DMAT);
-    hdma_usart3_tx.State = HAL_DMA_STATE_READY;
-
-    if (HAL_DMA_Start_IT(&hdma_usart3_tx,
-                         (uint32_t)buf,
-                         (uint32_t)&USART3->DR,
-                         len) != HAL_OK)
-    {
-        return;
+    uint16_t pos, added;
+    uint8_t wrapped;
+    uint32_t status;
+    if (!rx_started) return 0U;
+    status = USART3->SR;
+    if ((status & (USART_SR_ORE | USART_SR_FE | USART_SR_NE)) != 0U) {
+        __HAL_UART_CLEAR_OREFLAG(&huart3);
+        uart_fault = 1U;
     }
-    ATOMIC_SET_BIT(USART3->CR3, USART_CR3_DMAT);
+    /* Read position before TC: a wrap between the reads will be accounted for
+       on the next poll, rather than mistaken for an unread full buffer. */
+    pos = USART3_CMD_BUF_SIZE - __HAL_DMA_GET_COUNTER(&hdma_usart3_rx);
+    if (pos == USART3_CMD_BUF_SIZE) pos = 0U;
+    wrapped = (__HAL_DMA_GET_FLAG(&hdma_usart3_rx,
+                __HAL_DMA_GET_TC_FLAG_INDEX(&hdma_usart3_rx)) != RESET);
+    if (wrapped) {
+        __HAL_DMA_CLEAR_FLAG(&hdma_usart3_rx,
+                            __HAL_DMA_GET_TC_FLAG_INDEX(&hdma_usart3_rx));
+        /* Refresh after observing TC, so pos and wrap describe the same lap. */
+        pos = USART3_CMD_BUF_SIZE - __HAL_DMA_GET_COUNTER(&hdma_usart3_rx);
+        if (pos == USART3_CMD_BUF_SIZE) pos = 0U;
+    }
+    added = (pos >= rx_last) ? (pos - rx_last)
+                            : (USART3_CMD_BUF_SIZE - rx_last + pos);
+    if (wrapped && pos >= rx_last) added += USART3_CMD_BUF_SIZE;
+    rx_last = pos;
+    if ((uint32_t)rx_available + added >= USART3_CMD_BUF_SIZE) {
+        uart_fault = 1U;
+        rx_available = 0U;
+        rx_read = pos;
+    } else {
+        rx_available += added;
+    }
+    return rx_available;
 }
 
+uint16_t USART3_Read(uint8_t *buf, uint16_t len)
+{
+    uint16_t n = USART3_RxPoll(), i;
+    if (n > len) n = len;
+    for (i = 0U; i < n; ++i) {
+        buf[i] = usart3_cmd_buf[rx_read];
+        rx_read = (rx_read + 1U) % USART3_CMD_BUF_SIZE;
+    }
+    rx_available -= n;
+    return n;
+}
 
+void USART3_Service(void)
+{
+    if (tx_active && (hdma_usart3_tx.Instance->CR & DMA_SxCR_EN) == 0U) {
+        ATOMIC_CLEAR_BIT(USART3->CR3, USART_CR3_DMAT);
+        tx_active = 0U;
+        tx_read = (tx_read + 1U) % USART3_TX_SLOTS;
+        --tx_count;
+    }
+    if (!tx_active && tx_count != 0U) {
+        hdma_usart3_tx.State = HAL_DMA_STATE_READY;
+        if (HAL_DMA_Start(&hdma_usart3_tx, (uint32_t)tx_data[tx_read],
+                          (uint32_t)&USART3->DR, tx_len[tx_read]) != HAL_OK) {
+            uart_fault = 1U;
+            return;
+        }
+        tx_active = 1U;
+        ATOMIC_SET_BIT(USART3->CR3, USART_CR3_DMAT);
+    }
+}
 
+HAL_StatusTypeDef USART3_QueueTx(const uint8_t *buf, uint16_t len)
+{
+    USART3_Service();
+    if (!buf || len == 0U || len > USART3_TX_BYTES) return HAL_ERROR;
+    if (tx_count >= USART3_TX_SLOTS) return HAL_BUSY;
+    memcpy(tx_data[tx_write], buf, len);
+    tx_len[tx_write] = (uint8_t)len;
+    tx_write = (tx_write + 1U) % USART3_TX_SLOTS;
+    ++tx_count;
+    USART3_Service();
+    return HAL_OK;
+}
+
+void USART3_SendDMA(const uint8_t *buf, uint16_t len)
+{
+    (void)USART3_QueueTx(buf, len);
+}
+
+uint8_t USART3_TxBusy(void)
+{
+    USART3_Service();
+    return (tx_count != 0U || (USART3->SR & USART_SR_TC) == 0U);
+}
+
+uint8_t USART3_HasError(void) { return uart_fault; }
 /* USER CODE END 1 */

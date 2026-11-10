@@ -244,6 +244,9 @@ void TIM2_IRQHandler(void)
         switch(sys_state)
         {
             case working:
+#if !BT_or_TFCard
+                if (!BT_MotionReady()) return;
+#endif
                 if(HAL_GPIO_ReadPin(x_limit_r_grop,x_limit_r_pin) == x_limit_r_active){
                     return;
                 }

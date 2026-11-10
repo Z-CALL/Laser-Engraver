@@ -109,6 +109,8 @@ private:
        ★ 数据部分和 buildGrayArrayLines() 用的是**同一套规则**
          （弓字形倒序 + 灰度映射），所以两种导出出来的数据完全一致。 */
     QByteArray buildCardImageBinary() const;
+    QImage buildBluetoothImage() const;
+    void setTransferControls(bool active);
 
     /* 内嵌文件浏览面板（不弹独立窗口） */
     void enterFileBrowser(bool saveMode, const QStringList &filters,

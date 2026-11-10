@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QObject>
 #include <QQueue>
+#include <QImage>
 #include <QString>
 #include <QStringList>
 
@@ -197,7 +198,7 @@ public:
     /* 按 "串口名|描述" 列表枚举可用端口 */
     static QStringList availablePorts();
 
-    bool isOpen() const;
+    virtual bool isOpen() const;
 
     /* 打开串口；失败原因通过 errorString() 取 */
     bool open(const QString &portName);
@@ -361,7 +362,23 @@ private slots:
     /* 延迟执行的预填充（避开固件处理 55 66 AA 时 abort RX 的窗口） */
     void onPrefillTimeout();
 
+protected:
+    virtual qint64 writeToPort(const QByteArray &bytes);
+
 private:
+    friend class SerialIoTest;
+    void processIncoming(const QByteArray &chunk);
+    qint64 writeFrame(const QByteArray &frame);
+    bool flushWrites();
+    void maybeFinishHandshake();
+    QByteArray imagePacket(int index) const;
+    QImage m_sourceImage;
+    QQueue<QByteArray> m_expectedReports;
+    QByteArray m_pendingWrite;
+    bool m_streamActive = false;
+    bool m_firmwareReady = false;
+    bool m_waitStart = false;
+    bool m_writeRetryPending = false;
     QByteArray buildPacket(quint8 ctrl, quint8 gray) const;
     void emitLog(const QString &line);
     /* 串口层面的错误（校验位错/帧错/掉线）——诊断"字节到了但解不出来"的关键 */
@@ -388,7 +405,7 @@ private:
     QString      m_state;
 
     QQueue<QByteArray> m_queue;   /* 已封装好的整包 FIFO */
-    QByteArray   m_lastFrame;     /* 最后一次写出的帧：收到 55 88 AA 时原样重发 */
+    QByteArray   m_lastFrame;     /* 最近下发的数据帧，仅保留记录，不执行重发 */
     qint64       m_inFlight;      /* 已交给驱动、尚未写完的字节数 */
     int          m_intervalMs;
     int          m_totalPkts;     /* 整幅图预期包数，仅用于进度显示 */
@@ -423,7 +440,7 @@ private:
     /* ---- 回显驱动补货（主循环阶段的主要流控方式）---- */
     bool         m_echoDriven;      /* true = 数回显补货 */
     int          m_echoPerPacket;   /* 兜底值（拿不到行信息时用），v2 默认 1 */
-    int          m_prefillCount;    /* 启动预填充帧数，默认 2 */
+    int          m_prefillCount;    /* 旧主动预填接口参数；新流程默认 0，等待请求 */
     int          m_pumpedReports;   /* 上次补货时的回显计数增量基准 */
 
     /* ★ 按「行」精确补货
@@ -434,7 +451,7 @@ private:
     int          m_rowPackets;      /* 一行占几帧 = width（v2 一帧一点） */
     int          m_echoAccum;       /* 累加器：≥ m_rowPixels 就补一帧 */
 
-    /* 串口参数（默认按需求：115200 / 8 / 奇 / 1） */
+    /* 串口参数（默认 115200 / 8 / 无校验 / 1） */
     int          m_cfgBaud;
     int          m_cfgDataBits;
     int          m_cfgParity;

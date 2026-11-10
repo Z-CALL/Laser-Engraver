@@ -59,7 +59,6 @@ uint32_t read_cusor = 0;
 uint32_t write_cusor = 0;
 conformation x, y;
 volatile state sys_state;
-uint8_t* alarm;
 
 uint8_t ctrl_req[3] = {0x55, 0x44, 0xAA};   			 /* 换成你的 3 字节内容 */
 uint8_t req_pending = 0;                          	/* 1 = 已发出，等 67 字节回包 */
@@ -67,8 +66,8 @@ uint32_t req_sent_ms = 0;
 volatile uint8_t need_send_ctl = 0;   				      /* 1 = 该发控制信号了 */
 uint8_t RX_number = 0;
 uint8_t RX_data[1024][2] = {0};						//1024个缓冲区，[x][0]代表命令，[x][1]代表所对应的信息
-uint32_t RX_write_cusor = 0;
-uint32_t work_cusor = 0;
+volatile uint32_t RX_write_cusor = 0;
+volatile uint32_t work_cusor = 0;
 volatile uint8_t work_cusor_flag = 0;
 uint8_t DataBackFlag = 0;
 
@@ -77,6 +76,8 @@ uint32_t y_work_orgin = 0;
 
 uint8_t DataBack[4] = {0x33, 0x00, 0x00, 0xCC};
 uint8_t UART_Idle = 0;
+
+int8_t laserDelayId = 0;
 
 /* USER CODE END PV */
 
@@ -133,17 +134,19 @@ int main(void)
   MX_TIM2_Init();
 
   /* USER CODE BEGIN 2 */
-  
+
   OLED_Init();
-  
+
+  BSP_DelayInit();
+
   laser_close();
-  
+
   //test_tf_card(); 
-  
+
   //test_laser_PWM_fre_limit_24V();
   homing();
-  
-  
+
+
   //test_homing();
 //  test_go_to_point();
 //  test_laser_PWM_fre_limit_24V();
@@ -324,156 +327,13 @@ int main(void)
 #endif
 	}
 }
-	
-	
-	
+
+
+
+
 #else
-
-	if(WatingStart() != 1){
-		memset(RX_data, 0, 1024 * 2);
-		memset(usart3_cmd_buf, 0, USART3_CMD_BUF_SIZE);
-		char program_error[] = {"UR Try again..."};
-		OLED_ShowString(0, 16, program_error, OLED_FONT_08, 1);
-		OLED_Refresh();
-		if(WatingStart() != 1){
-            char program_error[] = {"USART error!!!"};
-            OLED_ShowString(0, 32, program_error, OLED_FONT_08, 1);
-            OLED_Refresh();
-			while(1);
-		}
-	}
-	
-	OLED_ShowNum(0,16,x.all_point,OLED_FONT_08, 1);
-	OLED_ShowNum(0,32,y.all_point,OLED_FONT_08, 1);
-    OLED_Refresh();
-	USART3_RxStart();
-	goto_point(x_work_orgin,y_work_orgin);
-    x.lock        = 0;
-    y.lock        = 0;
-    x.divide_step = 0;
-    y.divide_step = 0;
-	x.add_flag = 0;
-	y.add_flag = 0;
-	x.cur_point = 0;
-	y.cur_point = 0;
-	work_cusor = 0;
-
-	htim2.Init.Period    = RASTER_TIM2_PERIOD;
-	htim2.Init.Prescaler = 0U;
-	(void)HAL_TIM_Base_Init(&htim2);
-	__HAL_TIM_CLEAR_FLAG(&htim2, TIM_FLAG_UPDATE);
-
-	HAL_TIM_Base_Start_IT(&htim2);
-	
-	sys_state = working;
-	
-	RX_write_cusor = 0;
-	
-  /* USER CODE END 2 */
-
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  	while (1)
-  	{
-    /* USER CODE END WHILE */
-
-      	RX_number = USART3_RxPoll();
-      	if(RX_number >= USART3_FRAME_SIZE){
-			while((RX_number / 4) == 0){
-				if(usart3_cmd_buf[0] == 0x55 && usart3_cmd_buf[3] == 0xAA){
-					RX_data[(RX_write_cusor % 1024)][0] = usart3_cmd_buf[1];
-					RX_data[(RX_write_cusor % 1024)][1] = usart3_cmd_buf[2];
-					usart3_cmd_buf[0] = 0x00;
-					usart3_cmd_buf[1] = 0x00;
-					usart3_cmd_buf[2] = 0x00;
-					usart3_cmd_buf[3] = 0x00;
-					RX_write_cusor++;
-				}else{
-					Send_Again();
-				}
-			}
-			RX_number = 0;
-			USART3_RxStart();
-      	}
-		if(work_cusor - RX_write_cusor == 1023){
-			x.lock = 1;
-		}
-
-		// if(work_cusor > RX_write_cusor){
-		// 	Send_Next();
-		// }
-	  
-		if(y.cur_point >= y.all_point){
-			HAL_TIM_Base_Stop_IT(&htim2);
-			laser_close();
-			OLED_Clear();
-			char program_end[] = {"program end!"};
-			OLED_ShowString(0, 0, program_end, OLED_FONT_08, 1);
-			OLED_ShowNum(0,16,y.cur_point,OLED_FONT_08, 1);
-			OLED_ShowNum(0,32,x.cur_point,OLED_FONT_08, 1);
-			OLED_ShowString(0, 0, program_end, OLED_FONT_08, 1);
-			OLED_Refresh();
-			while(1);
-		}
-
-		if(x.add_flag){
-			x.add_flag = 0;
-			laser_open();
-		  
-#if TIME_DELAY
-		  
-			alarm = Creat_alarm(RX_data[work_cusor % 1024][1] * LASER_POWER);
-			if(alarm == NULL){
-				HAL_TIM_Base_Stop_IT(&htim2);
-				OLED_Clear();
-				char program_error[] = {"program error!!!"};
-				OLED_ShowString(0, 0, program_error, OLED_FONT_08, 1);
-				char program_error_1[] = {"delay_error!!!"};
-				OLED_ShowString(0, 16, program_error_1, OLED_FONT_08, 1);
-				OLED_Refresh();
-				while(1);
-			}
-		  
-#else
-		  
-        	set_delay_time(RX_data[work_cusor][1] * LASER_POWER);
-		  
-#endif
-		
-			DataBack[1] = RX_data[work_cusor][0];
-			DataBack[2] = RX_data[work_cusor][1];
-			DataBackFlag = 1;
-
-			work_cusor++;
-			if(work_cusor == 1024){
-				work_cusor = 0;
-			}
-		}
-	  
-		if(DataBackFlag == 1){
-			USART3_SendDMA(DataBack, 4);
-			DataBackFlag = 0;
-		}
-      delay_till();
-	  
-#if TIME_DELAY
-	  
-      if((alarm != NULL) && (*alarm)){
-        laser_close();
-        *alarm = 0;
-        free(alarm);
-        alarm = NULL;
-      }
-	  
-#endif
-	  
-    /* USER CODE BEGIN 3 */
-	}
-  /* USER CODE END 3 */
+    BT_Run();
 }
-
-
-
 
 #endif   /* BT_or_TFCard: 0 = BT/Bluetooth, 1 = TF card */
 

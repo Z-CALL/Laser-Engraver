@@ -467,11 +467,11 @@ void Widget::buildUi()
     /* 发送模式：握手（默认，固件来要才发）/ 自由（按包间隔自己发） */
     QHBoxLayout *serRow3 = new QHBoxLayout();
     m_serModeCombo = new QComboBox(m_mainPage);
-    m_serModeCombo->addItem(QStringLiteral("握手模式（等固件 0x55 0x44 0xAA，来一个发一个）"));
+    m_serModeCombo->addItem(QStringLiteral("握手模式（预填缓冲，逐点回传补充）"));
     m_serModeCombo->addItem(QStringLiteral("自由模式（按包间隔自己发）"));
     m_serModeCombo->setToolTip(QStringLiteral(
-        "握手模式：固件每发一个 0x55+0x44+0xAA，上位机才下发一条数据帧，"
-        "节奏完全由固件的物理动作（出光+走位）决定，不会灌爆它的缓冲。\n"
+        "握手模式：启动时按请求预填最多 1024 点；雕刻时每收到一个完成回传，"
+        "就补入一个新点。发送整幅图时自动选择此模式。\n"
         "自由模式：上位机按包间隔定时往外吐，需要自己猜一个合适的间隔。"));
     serRow3->addWidget(new QLabel(QStringLiteral("模式"), m_mainPage));
     serRow3->addWidget(m_serModeCombo, 1);
@@ -484,8 +484,8 @@ void Widget::buildUi()
     m_serHsTimeoutSpin->setValue(3000);
     m_serHsTimeoutSpin->setSuffix(QStringLiteral(" ms"));
     m_serHsTimeoutSpin->setToolTip(QStringLiteral(
-        "握手模式下等待固件请求的超时。超过这个时间没收到 0x55 0x44 0xAA，"
-        "就报错停发，避免固件跑飞时界面无声卡死。0 = 一直等。"));
+        "从预填开始，等待有效预填请求或完成回传的超时。超时后请求设备停止。"
+        "0 = 关闭上位机超时监控；固件仍保留自身的 5 秒超时。"));
     serRow3b->addWidget(new QLabel(QStringLiteral("握手超时"), m_mainPage));
     serRow3b->addWidget(m_serHsTimeoutSpin);
     serRow3b->addStretch(1);
@@ -889,6 +889,9 @@ void Widget::onSerialPixelReported(int seq, int gray)
 {
     Q_UNUSED(seq);          /* 序号仅用于统计，落点用"到达顺序"即可 */
     monitorFeed(gray);
+    m_serBar->setValue(m_monitorGot);
+    m_serBar->setFormat(QStringLiteral("下发 %1/%2 点；雕刻 %3 点")
+                        .arg(m_serSentPkts).arg(m_serTotalPkts).arg(m_monitorGot));
 }
 
 /* ====================== 串口下发 ====================== */
@@ -980,14 +983,9 @@ void Widget::onSerialOpenClose()
 
     if (m_ser->isHandshake())
     {
-        logMsg(QStringLiteral("握手模式就绪。上位机「不会主动发任何数据」，"
-                              "完全由固件发请求来驱动："), true);
-        logMsg(QStringLiteral("  · 0x55 0x44 0xAA → 回一条数据帧（cmd 0x11 / 0x22）"), true);
-        logMsg(QStringLiteral("  · 0x55 0x55 0xAA → 立刻回 55 66 AA（启动帧），"
-                              "随后它逐项来要 X/Y/速度/原点"), true);
-        logMsg(QStringLiteral("★ 取像素前先点「发送整幅图」把数据装进队列；"
-                              "配置包不用装载，固件来要就直接回。"), false);
-        logMsg(QStringLiteral("（收到的上行字节会打在日志里；若一直没提示，说明字节根本没到）"), true);
+        logMsg(QStringLiteral("握手模式就绪：选好图片后点「发送整幅图」，等待设备就绪后自动启动。"), true);
+        logMsg(QStringLiteral("启动时按 55 44 AA 请求预填缓冲；雕刻时每收到 33 cmd gray CC 补一个点。"), true);
+        logMsg(QStringLiteral("全部点完成回传后才显示雕刻完成；中止会发送 55 99 AA。"), true);
     }
 }
 
@@ -1009,7 +1007,7 @@ void Widget::onSerialModeChanged(int idx)
     m_serHsTimeoutSpin->setEnabled(hs);
 
     if (hs)
-        logMsg(QStringLiteral("已切到握手模式：固件每发一个 0x55 0x44 0xAA，上位机下发一个包"), true);
+        logMsg(QStringLiteral("已切到握手模式：先预填缓冲，随后每完成回传一个点就补一个点"), true);
     else
         logMsg(QStringLiteral("已切到自由模式：按包间隔定时下发，需自行确认固件能跟上"), false);
 }
@@ -1022,27 +1020,17 @@ void Widget::onSerialHsTimeoutChanged(int ms)
 
 void Widget::onSerialRequestReceived(int seq, int remaining)
 {
-    m_serBar->setFormat(QStringLiteral("握手第 %1 次请求 / 剩 %2 帧").arg(seq).arg(remaining));
-    if (remaining > 0)
-        setStatus(QStringLiteral("握手中… 固件已请求 %1 次，已下发，剩 %2 帧")
-                  .arg(seq).arg(remaining), true);
-    else
-        setStatus(QStringLiteral("固件第 %1 次请求，但队列已空 —— 未下发。"
-                                 "若是初次使用，请先点「发送整幅图」装载数据")
-                  .arg(seq), false);
+    m_serBar->setFormat(QStringLiteral("缓冲预填：已请求 %1 点 / 剩 %2 点未下发")
+                        .arg(seq).arg(remaining));
+    setStatus(QStringLiteral("正在预填缓冲，已下发 %1 点").arg(m_serSentPkts), true);
 }
 
 void Widget::onSerialHandshakeTimeout(int waitedMs, int remaining)
 {
-    m_serSendBtn->setEnabled(true);
-    m_serAbortBtn->setEnabled(false);
-    m_serOpenBtn->setEnabled(true);
-    m_serBar->setFormat(QStringLiteral("握手超时"));
-    setStatus(QStringLiteral("握手超时：固件要过数据之后就没了动静，%1 ms 没再收到请求，剩 %2 帧未发")
+    setTransferControls(false);
+    m_serBar->setFormat(QStringLiteral("通信超时"));
+    setStatus(QStringLiteral("蓝牙通信超时：%1 ms 无有效进展，剩余 %2 点未下发，已请求停止")
               .arg(waitedMs).arg(remaining), false);
-    logMsg(QStringLiteral("[!] 该超时的含义是「固件要过一个包之后就不再来了」。"
-                          "若从头到尾一次请求都没收到，那不是超时，"
-                          "而是字节根本没到 —— 查接线 / 端口 / 波特率 / 校验位。"), false);
 }
 
 /** 每收到上行字节就刷新一次"收 N 字节"，让用户区分"没收到"和"收到了但不匹配"。 */
@@ -1066,12 +1054,9 @@ void Widget::onSerialRxActivity(qint64 totalBytes)
 void Widget::onSerialFirmwareError(int code, const QString &msg)
 {
     Q_UNUSED(code);
-    Q_UNUSED(msg);
-
-    setStatus(QStringLiteral("★ 固件报错：蓝牙接收超时 —— 原因与操作顺序见日志区"), false);
-
-    if (m_serInfo)
-        m_serInfo->setStyleSheet("color: orange;");
+    setStatus(msg, false);
+    logMsg(msg, false);
+    if (m_serInfo) m_serInfo->setStyleSheet("color: orange;");
 }
 
 /**
@@ -1083,12 +1068,10 @@ void Widget::onSerialFirmwareError(int code, const QString &msg)
  */
 void Widget::onSerialFirmwareReady(int count)
 {
-    setStatus(QStringLiteral("★ 固件已就绪（第 %1 次通知）—— 请点「发送整幅图」，"
-                             "装载完会自动下发 55 66 AA 启动")
-              .arg(count), true);
-
-    if (m_serInfo)
-        m_serInfo->setStyleSheet("color: green;");
+    Q_UNUSED(count);
+    if (m_ser->isStreaming()) return;
+    setStatus(QStringLiteral("设备已就绪，可以发送整幅图"), true);
+    if (m_serInfo) m_serInfo->setStyleSheet("color: green;");
 }
 
 /**
@@ -1141,8 +1124,9 @@ void Widget::onSerialPreview()
         return;
     }
 
-    const int w = m_gray.width();
-    const int h = m_gray.height();
+    const QImage image = buildBluetoothImage();
+    const int w = image.width();
+    const int h = image.height();
     const bool bidi = m_bidiBox->isChecked();
 
     logMsg(QStringLiteral("尺寸   : %1 x %2，共 %3 点 = %3 帧（每帧 4 字节）")
@@ -1152,10 +1136,11 @@ void Widget::onSerialPreview()
                      : QStringLiteral("自然行序")), true);
 
     logMsg(QStringLiteral("上行   : 固件 → 上位机"), true);
-    logMsg(QStringLiteral("           0x55 0x44 0xAA → 回一条数据帧（BT_Init 阶段，共 1024 次）"), true);
-    logMsg(QStringLiteral("           0x55 0x55 0xAA → 回 0x55 0x66 0xAA，随后逐项要配置"), true);
+    logMsg(QStringLiteral("           0x55 0x44 0xAA → 预填一个点，共 min(1024, 总点数) 次"), true);
+    logMsg(QStringLiteral("           0x44 field 0xBB → 配置应答 44 hi lo BB"), true);
     logMsg(QStringLiteral("           0x55 0x77 0xAA → 就绪，等用户点「发送整幅图」后回 0x55 0x66 0xAA"), true);
-    logMsg(QStringLiteral("           0x33 cmd gray 0xCC → 回显，收到就补一条数据帧"), true);
+    logMsg(QStringLiteral("           0x33 cmd gray 0xCC → 该点已结束出光，校验后补一个点"), true);
+    logMsg(QStringLiteral("           0x55 0x10 0xAA → 设备停止报错；下行 55 99 AA → 中止"), true);
     logMsg(QStringLiteral("         当前模式: %1")
            .arg(m_ser->isHandshake() ? QStringLiteral("握手（收到才发）")
                                      : QStringLiteral("自由（按间隔自己发）")), true);
@@ -1165,7 +1150,7 @@ void Widget::onSerialPreview()
     {
         if (y >= h)
             break;
-        const uchar *row = m_gray.constScanLine(y);
+        const uchar *row = image.constScanLine(y);
         const bool rev = bidi && ((y & 1) != 0);
         for (int c = 0; c < w && c < 4; ++c)
         {
@@ -1202,11 +1187,8 @@ void Widget::onCfgValueChanged()
 /** 固件发 0x55 0x55 0xAA 来要配置：SerialIo 已回 55 66 AA，接下来它会逐项要字段。 */
 void Widget::onSerialConfigRequest(int seq)
 {
-    setStatus(QStringLiteral("固件请求配置第 %1 次 → 已回 55 66 AA，"
-                             "随后逐项应答（X=%2 Y=%3 速度=%4 原点=(%5,%6)）")
-              .arg(seq).arg(m_cfgXSpin->value())
-              .arg(m_cfgYSpin->value()).arg(m_cfgSpeedSpin->value())
-              .arg(m_cfgXOrgSpin->value()).arg(m_cfgYOrgSpin->value()), true);
+    setStatus(QStringLiteral("收到旧式配置请求 #%1，请使用匹配的蓝牙固件并点击发送整幅图")
+              .arg(seq), false);
 }
 
 /**
@@ -1250,126 +1232,41 @@ void Widget::onSerialSendConfig()
 
 void Widget::onSerialSend()
 {
-    if (m_gray.isNull())
-    {
-        noticeInfo(QStringLiteral("提示"), QStringLiteral("请先打开一张图片"));
+    if (m_gray.isNull() || !m_ser->isOpen()) {
+        noticeInfo(QStringLiteral("提示"), QStringLiteral("请先打开图片和蓝牙串口"));
         return;
     }
-    if (!m_ser->isOpen())
-    {
-        noticeInfo(QStringLiteral("提示"), QStringLiteral("请先打开串口"));
+    if (m_ser->isStreaming()) return;
+    if (!m_bidiBox->isChecked()) {
+        noticeInfo(QStringLiteral("提示"), QStringLiteral("当前固件采用弓字形扫描，请勾选弓字形后发送"));
         return;
     }
-    if (m_ser->isStreaming())
-    {
-        setStatus(QStringLiteral("正在发送中，请先中止或等待完成"), false);
+    const int w = m_gray.width(), h = m_gray.height();
+    const qint64 total = qint64(w) * h;
+    if (w > 65535 || h > 65535 || total > 2147483647LL) {
+        noticeInfo(QStringLiteral("提示"), QStringLiteral("图像尺寸超出蓝牙协议范围"));
         return;
     }
-    if (m_ser->pendingBytes() > 0)
-    {
-        if (!noticeConfirm(QStringLiteral("确认"),
-                QStringLiteral("队列里还有 %1 字节未发完，确定重新开始下发整幅图吗？\n"
-                               "（会先清空队列）").arg(m_ser->pendingBytes())))
-            return;
-        m_ser->abortStream();
-    }
-
-    const int w = m_gray.width();
-    const int h = m_gray.height();
-    const int pktsPerRow = (w + 63) / 64;
-    const qint64 totalPkts = (qint64)pktsPerRow * h;
-    const bool hs = m_ser->isHandshake();
-    const double seconds = hs ? 0.0
-                              : (double)totalPkts * m_serIntervalSpin->value() / 1000.0;
-
-    if (hs)
-        logMsg(QStringLiteral("发送参数: %1 x %2, 弓字形=%3, 握手模式(等固件 0x55 0x44 0xAA), 共 %4 包")
-               .arg(w).arg(h)
-               .arg(m_bidiBox->isChecked() ? QStringLiteral("是") : QStringLiteral("否"))
-               .arg(totalPkts), true);
-    else
-        logMsg(QStringLiteral("发送参数: %1 x %2, 弓字形=%3, 自由模式 包间隔 %4ms, 预计 %5 秒")
-               .arg(w).arg(h)
-               .arg(m_bidiBox->isChecked() ? QStringLiteral("是") : QStringLiteral("否"))
-               .arg(m_serIntervalSpin->value())
-               .arg(seconds, 0, 'f', 1), true);
-
-    /* ★★ 自诊断（发侧）：把"即将发出去的首包前 16 个字节"原样打出来。
-       和固件回传的灰度对照就能立刻分开两种故障：
-         发出去非 0 + 回传全 0 → 固件没收到（链路/时序）
-         发出去本来就是 0      → 数据被灰度阈值砍光了（改阈值即可） */
-    {
-        const uchar *p0 = m_gray.constScanLine(0);
-        const int n = qMin(16, w);
-        QString s;
-        int nz = 0;
-        for (int i = 0; i < n; ++i)
-        {
-            s += QStringLiteral("%1 ").arg(p0[i], 2, 16, QChar('0')).toUpper();
-            if (p0[i] != 0) ++nz;
-        }
-        m_firstPktAllZero = (nz == 0);
-        logMsg(QStringLiteral("[诊断] 待发首包前 %1 字节: %2").arg(n).arg(s.trimmed()), true);
-        if (m_firstPktAllZero)
-            logMsg(QStringLiteral("[诊断] ⚠ 这 %1 字节全是 0 —— 数据本身就没内容，"
-                                  "先把「背景截断阈值」调小（可试 0）再发").arg(n), false);
-    }
-
-    m_serSentPkts  = 0;
-    m_serTotalPkts = (int)qMin<qint64>(totalPkts, 2000000000LL);
-    m_serBar->setRange(0, m_serTotalPkts);
+    m_serModeCombo->setCurrentIndex(0);
+    m_ser->setMode(SerialIo::ModeHandshake);
+    m_cfgXSpin->setValue(w);
+    m_cfgYSpin->setValue(h);
+    onCfgValueChanged();
+    m_serSentPkts = 0;
+    m_serTotalPkts = int(total);
+    m_serBar->setRange(0, int(total));
     m_serBar->setValue(0);
-    m_serBar->setFormat(QStringLiteral("0/%1 帧").arg(m_serTotalPkts));
-    m_serSendBtn->setEnabled(false);
-    m_serAbortBtn->setEnabled(true);
-    m_serOpenBtn->setEnabled(false);
+    m_serBar->setFormat(QStringLiteral("下发 0/%1 点；雕刻 0 点").arg(total));
+    setTransferControls(true);
     m_serClock.start();
-
-    /* ★ 进入雕刻：清空监看画布并切到监看页，开始接收固件回传的每一个像素。
-       行方向在这里一并锁存（与下面 beginImage 用的是同一个值）。 */
-    monitorBegin(w, h, m_bidiBox->isChecked());
-
-    /* 用 beginImage + 逐行 feedRow：每行之间回一次事件循环，进度条才动得起来。
-       倒序（弓字形）在 SerialIo 内部按行号判定，这里只负责给原始行。 */
-    m_ser->beginImage(w, h, m_bidiBox->isChecked());
-    for (int y = 0; y < h; ++y)
-    {
-        if (!m_ser->isOpen())
-            break;
-        m_ser->feedRow(m_gray.constScanLine(y), w);
-
-        /* ★ 握手模式下 feedRow 内部会因 waitQueueDrain() 阻塞等固件来要，
-           所以这里必须把事件循环喂出去，否则固件的 0x44 进不来 → 死等。
-           自由模式只是为了让进度条动，频率可以低一些。 */
-        const int stride = hs ? 0x07 : 0x0F;
-        if ((y & stride) == stride)
-        {
-            setStatus(QStringLiteral("下发中… 第 %1 / %2 行").arg(y + 1).arg(h), true);
-            QGuiApplication::processEvents();
-        }
-    }
-    m_ser->endImage();
-
-    /* 握手模式：endImage 在"队列还有货"时会提前返回（等固件来取），
-       不会走 onSerialFinished。所以这里要自己把状态摆成"已装载、待命"。 */
-    if (hs && m_ser->isOpen())
-    {
-        /* ★ 队列装载完毕，现在才通知固件"可以开始了"（帧 55 66 AA）。
-           顺序不能反 —— 固件一收到这个命令就会立刻进 BT_Init() 开始要数据，
-           必须先等队列装好，否则它第一轮就扑空、白等一个超时。
-           固件那边此时正停在 waiting() 里反复发 55 77 AA 等这一帧。 */
-        if (m_ser->sendStart())
-        {
-            setStatus(QStringLiteral("已下发启动命令（55 66 AA），队列 %1 帧待取 —— "
-                                     "等固件发 0x55 0x44 0xAA，来一个发一个")
-                      .arg(m_ser->pendingPackets()), true);
-        }
-        else
-        {
-            setStatus(QStringLiteral("数据已装载 %1 帧，但启动命令下发失败 —— 见日志")
-                      .arg(m_serBar->maximum()), false);
-        }
-    }
+    monitorBegin(w, h, true);
+    const QImage image = buildBluetoothImage();
+    m_firstPktAllZero = true;
+    for (int i = 0; i < qMin(16, w); ++i)
+        if (image.constScanLine(0)[i] != 0) m_firstPktAllZero = false;
+    setStatus(QStringLiteral("蓝牙任务准备中：等待设备就绪、配置和缓冲预填"), true);
+    m_ser->startStream(image, w, true);
+    if (!m_ser->isStreaming()) setTransferControls(false);
 }
 
 void Widget::onSerialAbort()
@@ -1390,45 +1287,40 @@ void Widget::onSerialPacketSent(int ctrl, int pixelCount, quint16 crc, int inFli
 
 void Widget::onSerialProgress(int sent, int total, int rows, int totalRows)
 {
-    /* 用自己记的总数更稳：握手模式下 total 可能在某次 beginImage 之前是 0 */
-    const int tot = (total > 0) ? total : m_serTotalPkts;
-    m_serSentPkts = sent;
-    if (tot > 0)
-    {
-        m_serBar->setRange(0, tot);
-        m_serBar->setValue(sent);
-    }
-    /* 握手模式不改 format —— 那里由 onSerialRequestReceived 显示请求次数，
-       更能反映"固件要了几次"。 */
-    if (!m_ser->isHandshake())
-        m_serBar->setFormat(QStringLiteral("%1/%2 帧  %3/%4 行")
-                            .arg(sent).arg(tot).arg(rows).arg(qMax(0, totalRows)));
     Q_UNUSED(rows);
+    Q_UNUSED(totalRows);
+    m_serSentPkts = sent;
+    const int count = total > 0 ? total : m_serTotalPkts;
+    if (count > 0) {
+        m_serBar->setRange(0, count);
+        m_serBar->setValue(m_monitorGot);
+        m_serBar->setFormat(QStringLiteral("下发 %1/%2 点；雕刻 %3 点")
+                            .arg(sent).arg(count).arg(m_monitorGot));
+    }
 }
 
 void Widget::onSerialFinished(bool aborted)
 {
-    m_serSendBtn->setEnabled(true);
-    m_serAbortBtn->setEnabled(false);
-    m_serOpenBtn->setEnabled(true);
+    setTransferControls(false);
 
     const double sec = (double)m_serClock.elapsed() / 1000.0;
     if (aborted)
     {
         m_serBar->setFormat(QStringLiteral("已中止"));
-        setStatus(QStringLiteral("下发已中止"), false);
+        setStatus(QStringLiteral("任务已中止"), false);
         /* 中止：固件不会再画了，收尾监看 */
         monitorEnd(true);
         return;
     }
     m_serBar->setValue(m_serBar->maximum());
     if (m_ser->isHandshake())
-        m_serBar->setFormat(QStringLiteral("完成 %1 帧 / 固件请求 %2 次")
-                            .arg(m_serSentPkts).arg(m_ser->requestCount()));
+        m_serBar->setFormat(QStringLiteral("雕刻完成：回传 %1 点 / 下发 %2 点")
+                            .arg(m_ser->reportCount()).arg(m_serSentPkts));
     else
         m_serBar->setFormat(QStringLiteral("完成"));
-    setStatus(QStringLiteral("下发完成，用时 %1 秒").arg(sec, 0, 'f', 1), true);
-    logMsg(QStringLiteral("下发完成，用时 %1 秒").arg(sec, 0, 'f', 1), true);
+    const QString result = m_ser->isHandshake() ? QStringLiteral("雕刻完成") : QStringLiteral("发送完成");
+    setStatus(QStringLiteral("%1，用时 %2 秒").arg(result).arg(sec, 0, 'f', 1), true);
+    logMsg(QStringLiteral("%1，用时 %2 秒").arg(result).arg(sec, 0, 'f', 1), true);
 }
 
 void Widget::onSerialError(const QString &msg)
@@ -2008,4 +1900,32 @@ void Widget::onFbCancel()
     m_pendingGrayLines.clear();
     m_fbSaveBinary = false;            /* ★ 取消时也要清掉二进制待存内容 */
     m_pendingBinary.clear();
+}
+
+
+QImage Widget::buildBluetoothImage() const
+{
+    QImage image = m_gray.copy();
+    const int lo = m_grayLoSpin->value(), hi = m_grayHiSpin->value();
+    if (lo == 0 && hi == 255) return image;
+    for (int y = 0; y < image.height(); ++y) {
+        uchar *row = image.scanLine(y);
+        for (int x = 0; x < image.width(); ++x) {
+            if (row[x] != 0)
+                row[x] = uchar(qBound(0, lo + (int(row[x]) * (hi - lo) + 127) / 255, 255));
+        }
+    }
+    return image;
+}
+
+void Widget::setTransferControls(bool active)
+{
+    m_serSendBtn->setEnabled(!active);
+    m_serAbortBtn->setEnabled(active);
+    m_serOpenBtn->setEnabled(!active);
+    QWidget *controls[] = {m_openBtn, m_grayBtn, m_widthSpin, m_heightSpin,
+        m_bidiBox, m_grayLoSpin, m_grayHiSpin, m_grayCutSpin, m_cfgXSpin,
+        m_cfgYSpin, m_cfgSpeedSpin, m_cfgXOrgSpin, m_cfgYOrgSpin,
+        m_serModeCombo, m_serConfigBtn};
+    for (QWidget *control : controls) control->setEnabled(!active);
 }
