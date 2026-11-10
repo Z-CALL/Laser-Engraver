@@ -4,10 +4,13 @@
 #include <QEventLoop>
 #include <QSerialPort>
 #include <deque>
+#include <vector>
+#include <utility>
 #include <cstdio>
 #include <cstdlib>
 #include "serialio.h"
 extern "C" {
+#include "../../Core/Inc/step_motor.h"
 void fw_reset(void);
 void fw_input(const char *, int);
 int fw_output(char *, int);
@@ -16,6 +19,9 @@ unsigned fw_completed(void), fw_taken(void), fw_received(void);
 unsigned fw_xedges(void), fw_yedges(void);
 int fw_laser(void), fw_paused(void), fw_running(void), fw_waiting(void);
 void fw_limit(int), fw_block_tx(int);
+int fw_position(int, int, int, int);
+unsigned fw_xposition(void), fw_yposition(void);
+unsigned fw_first_ticks(void), fw_last_ticks(void), fw_fastest_ticks(void);
 }
 #define CHECK(expr) do { if (!(expr)) { \
     std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); std::abort(); \
@@ -93,7 +99,7 @@ static void job(int w, int h, bool stall, bool backpressure) {
     for (int t = 0; t < 180000 && io.isStreaming(); ++t) {
         if (fw_running() && runningAt < 0) runningAt = io.now;
         if (stall && runningAt >= 0)
-            io.holdDown = io.now - runningAt < 4200;
+            io.holdDown = io.now - runningAt < 4800;
         if (backpressure && fw_completed() >= 3 && !blocked) {
             fw_block_tx(1); blockAt = io.now; blocked = true;
         }
@@ -242,8 +248,96 @@ static void zeroWriteTest() {
     std::puts("PASS serial write returning zero retries without losing frame");
 }
 
+static void motionTests() {
+    CHECK(!MotionProfile_Configure(84000000, 2626, 0, 2000, 100000));
+    CHECK(MotionProfile_Configure(84000000, 2626, 100, 2000, 100000));
+    const unsigned start = MotionProfile_StartTicks();
+    CHECK(start == 21000);
+    unsigned fastest = start;
+    for (unsigned count : {1U, 2U, 3U, 48U, 100U, 1000U, 5000U}) {
+        motion_profile profile; MotionProfile_Reset(&profile);
+        std::vector<unsigned> ticks;
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned period = MotionProfile_NextTicks(&profile, count - i);
+            CHECK(period >= 2626 && period <= start);
+            fastest = qMin(fastest, period);
+            ticks.push_back(period);
+        }
+        CHECK(ticks.front() == start && ticks.back() == start);
+        for (unsigned i = 0; i < count; ++i) CHECK(ticks[i] == ticks[count - 1U - i]);
+        for (unsigned i = 1; i <= (count - 1U) / 2U; ++i) CHECK(ticks[i] <= ticks[i-1]);
+    }
+    CHECK(fastest < start);
+    CHECK(MotionProfile_Configure(84000000, 2626, 50, 2000, 100000));
+    motion_profile slower; MotionProfile_Reset(&slower);
+    for (unsigned i = 0; i < 10000; ++i) CHECK(MotionProfile_NextTicks(&slower, 10000-i) >= 5252);
+    // A ramp longer than the table reduces the attainable speed.
+    CHECK(MotionProfile_Configure(84000000, 2626, 100, 2000, 1));
+    MotionProfile_Reset(&slower);
+    for (unsigned i = 0; i < 10000; ++i)
+        CHECK(MotionProfile_NextTicks(&slower, 10000-i) >= 20900);
+    for (const auto &lengths : {std::pair<unsigned,unsigned>(0,0), {1,0}, {0,48}, {7,3}, {300,401}, {4800,960}}) {
+        motion_line line; MotionLine_Init(&line, lengths.first, lengths.second);
+        unsigned nx=0, ny=0;
+        while (line.completed < line.total) {
+            const unsigned axes=MotionLine_Next(&line);
+            nx += (axes & 1U) != 0; ny += (axes & 2U) != 0;
+            CHECK(nx == (uint64_t(line.completed) * lengths.first) / line.total);
+            CHECK(ny == (uint64_t(line.completed) * lengths.second) / line.total);
+        }
+        CHECK(nx == lengths.first && ny == lengths.second);
+        CHECK(MotionLine_Next(&line) == 0);
+    }
+    std::puts("PASS trapezoid/triangle symmetry, speed caps, short moves and XY interpolation");
+}
+
+static void positioningTests() {
+    for (int direction = 0; direction < 2; ++direction) {
+        fw_reset();
+        CHECK(MotionProfile_Configure(84000000, 2626, 100, 2000, 100000));
+        CHECK(fw_position(direction ? 73 : 0, direction ? 29 : 0,
+                          direction ? 0 : 73, direction ? 0 : 29) == 1);
+        CHECK(fw_xposition() == unsigned(direction ? 0 : 73));
+        CHECK(fw_yposition() == unsigned(direction ? 0 : 29));
+        CHECK(fw_xedges() == 73U * 96 && fw_yedges() == 29U * 96);
+        CHECK(!fw_laser());
+    }
+    fw_reset();
+    CHECK(MotionProfile_Configure(84000000, 2626, 100, 2000, 100000));
+    CHECK(fw_position(0,0,0,0) == 1);
+    CHECK(fw_xedges() == 0 && fw_yedges() == 0);
+    fw_limit(1);
+    CHECK(fw_position(0,0,10,10) == -1);
+    CHECK(fw_xedges() == 0 && fw_yedges() == 0 && !fw_laser());
+    CHECK(fw_position(0,0,-1,0) == -1);
+    std::puts("PASS production XY positioning, reverse moves, exact pulses and limit stop");
+}
+
+static int speedJob(int percent) {
+    fw_reset(); SerialIoTest io;
+    io.setConfigValues(65, 1, percent, 0, 0);
+    io.startStream(image(65, 1), 65, true);
+    for (int i=0; i<40000 && io.isStreaming(); ++i) io.advance();
+    CHECK(io.successes == 1 && io.aborts == 0 && io.reportCount() == 65);
+    CHECK(fw_xedges() == 65U * 96 && fw_yedges() == 0);
+    CHECK(fw_first_ticks() == MotionProfile_StartTicks());
+    CHECK(fw_last_ticks() == MotionProfile_StartTicks());
+    CHECK(fw_fastest_ticks() >= unsigned((2626 * 100 + percent - 1) / percent));
+    return io.now;
+}
+
+static void speedTests() {
+    const int full = speedJob(100), half = speedJob(50), minimum = speedJob(1);
+    CHECK(full < half && half < minimum);
+    std::printf("PASS actual scan speed 100%%=%dms 50%%=%dms 1%%=%dms, slow start/end", full, half, minimum);
+    std::puts("");
+}
+
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
+    motionTests();
+    positioningTests();
+    speedTests();
     job(1, 1, false, false);
     job(7, 9, false, false);
     job(32, 32, false, false);

@@ -114,7 +114,72 @@ static int goto_point_fail(void)
     return -1;
 }
 
+#if !BT_or_TFCard && MOTION_PROFILE_ENABLE
+static int goto_point_planned(int x_point, int y_point)
+{
+    motion_line line;
+    motion_profile profile;
+    uint32_t x_start = x.cur_point, y_start = y.cur_point;
+    uint32_t x_done = 0U, y_done = 0U, start_ms, budget, clock;
+    uint32_t dx, dy;
+    uint8_t x_positive, y_positive;
+    if (x_point < 0 || y_point < 0) return -1;
+    x_positive = (uint32_t)x_point >= x_start;
+    y_positive = (uint32_t)y_point >= y_start;
+    dx = x_positive ? (uint32_t)x_point - x_start : x_start - (uint32_t)x_point;
+    dy = y_positive ? (uint32_t)y_point - y_start : y_start - (uint32_t)y_point;
+    if (dx > 65535U || dy > 65535U) return -1;
+    HAL_TIM_Base_Stop_IT(&htim2);
+    sys_state = idle;
+    laser_close();
+    HAL_GPIO_WritePin(x_plus_grop, x_plus_pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(y_plus_grop, y_plus_pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(x_dir_grop, x_dir_pin, x_positive ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(y_dir_grop, y_dir_pin, y_positive ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    (void)BSP_DelayUs(10U); /* DIR setup time before first STEP. */
+    MotionLine_Init(&line, dx * STEP_DIVIDE * 3U, dy * STEP_DIVIDE * 3U);
+    MotionProfile_Reset(&profile);
+    clock = HAL_RCC_GetPCLK1Freq();
+    if (HAL_RCC_GetHCLKFreq() != clock) clock *= 2U;
+    budget = MotionProfile_MoveBudgetMs(line.total);
+    start_ms = HAL_GetTick();
+    while (line.completed < line.total) {
+        uint32_t ticks, us;
+        uint8_t axes;
+        if (HAL_GPIO_ReadPin(x_limit_r_grop, x_limit_r_pin) == x_limit_r_active ||
+            HAL_GPIO_ReadPin(x_limit_l_grop, x_limit_l_pin) == x_limit_l_active ||
+            HAL_GPIO_ReadPin(y_limit_d_grop, y_limit_d_pin) == y_limit_d_active ||
+            HAL_GPIO_ReadPin(y_limit_u_grop, y_limit_u_pin) == y_limit_u_active ||
+            HAL_GetTick() - start_ms > budget) return goto_point_fail();
+        ticks = MotionProfile_NextTicks(&profile, line.total - line.completed);
+        us = (uint32_t)(((uint64_t)ticks * 1000000U + clock - 1U) / clock);
+        axes = MotionLine_Next(&line);
+        if (axes & 1U) HAL_GPIO_WritePin(x_plus_grop, x_plus_pin, GPIO_PIN_SET);
+        if (axes & 2U) HAL_GPIO_WritePin(y_plus_grop, y_plus_pin, GPIO_PIN_SET);
+        (void)BSP_DelayUs(us);
+        if (axes & 1U) {
+            HAL_GPIO_WritePin(x_plus_grop, x_plus_pin, GPIO_PIN_RESET);
+            ++x_done;
+            x.cur_point = x_positive ? x_start + x_done / (STEP_DIVIDE * 3U)
+                                     : x_start - x_done / (STEP_DIVIDE * 3U);
+        }
+        if (axes & 2U) {
+            HAL_GPIO_WritePin(y_plus_grop, y_plus_pin, GPIO_PIN_RESET);
+            ++y_done;
+            y.cur_point = y_positive ? y_start + y_done / (STEP_DIVIDE * 3U)
+                                     : y_start - y_done / (STEP_DIVIDE * 3U);
+        }
+        (void)BSP_DelayUs(us);
+    }
+    x.lock = y.lock = x.divide_step = y.divide_step = 0U;
+    return 1;
+}
+#endif
+
 int goto_point(int x_point,int y_point){
+#if !BT_or_TFCard && MOTION_PROFILE_ENABLE
+    if (MotionProfile_IsConfigured()) return goto_point_planned(x_point, y_point);
+#endif
     laser_close();
 	int8_t x_dir = 0;
 	int8_t y_dir = 0;

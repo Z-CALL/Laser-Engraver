@@ -519,10 +519,12 @@ void Widget::buildUi()
     m_cfgYSpin->setValue(64);
     m_cfgYSpin->setToolTip(QStringLiteral("Y轴一列像素点数（= 图像高）。2 字节，大端。"));
     m_cfgSpeedSpin = new QSpinBox(m_mainPage);
-    m_cfgSpeedSpin->setRange(0, 255);
+    m_cfgSpeedSpin->setRange(1, 100);
     m_cfgSpeedSpin->setValue(100);
+    m_cfgSpeedSpin->setSuffix(QStringLiteral(" %"));
     m_cfgSpeedSpin->setToolTip(QStringLiteral(
-        "加工速度。1 字节，0~255，单位由固件定义。"));
+        "蓝牙目标速度：当前固件扫描上限的 1%~100%，100% 不超过原固定速度。"
+        "启动、行尾及换向采用加减速；短行可能达不到目标速度。协议值为 16 位。"));
 
     /* 作业原点：图像起点相对机器原点（回零点）的偏移，单位 = 像素点。 */
     m_cfgXOrgSpin = new QSpinBox(m_mainPage);

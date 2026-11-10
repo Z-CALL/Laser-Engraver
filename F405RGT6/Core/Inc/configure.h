@@ -17,6 +17,13 @@
 //步进电机的细分
 #define STEP_DIVIDE 16
 
+/* 首版梯形速度规划：仅蓝牙扫描/定位使用，TF 与回零流程保持原有节拍。
+ * 单位为驱动器 STEP 完整脉冲；每个像素为 STEP_DIVIDE*3 个脉冲。
+ * 以下为待实机整定的起步参数，不代表机械系统的额定能力。 */
+#define MOTION_PROFILE_ENABLE 1
+#define MOTION_START_PPS 2000U
+#define MOTION_ACCEL_PPS2 100000U
+
 //DMA缓冲区大小
 #define ROW_BUFFER_SIZE 4096
 

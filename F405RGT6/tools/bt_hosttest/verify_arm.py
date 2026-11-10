@@ -3,10 +3,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+import re
 import xml.etree.ElementTree as ET
 
 root = Path(__file__).resolve().parents[2]
 output = root.parent / ".build-bt" / "firmware"
+if "--motion-disabled" in sys.argv[2:]: output = output / "motion-disabled"
 output.mkdir(parents=True, exist_ok=True)
 compiler = Path(sys.argv[1])
 project = root / "MDK-ARM" / "JiGuang.uvprojx"
@@ -20,6 +22,13 @@ for entry in tree.findall(".//File"):
 flags = ["-mcpu=cortex-m4", "-mthumb", "-mfpu=fpv4-sp-d16", "-mfloat-abi=softfp",
          "-std=gnu99", "-Os", "-ffunction-sections", "-fdata-sections",
          "-DUSE_HAL_DRIVER", "-DSTM32F405xx"]
+if "--motion-disabled" in sys.argv[2:]:
+    override = output / "configure-motion-disabled.h"
+    source = (root / "Core/Inc/configure.h").read_text(encoding="utf-8-sig")
+    source, count = re.subn(r"(#define\s+MOTION_PROFILE_ENABLE\s+)1\b", r"\g<1>0", source)
+    if count != 1: raise SystemExit("Motion feature switch not found")
+    override.write_text('#include <stdint.h>\n' + source, encoding="utf-8")
+    flags += ["-include", str(override)]
 for path in ("Core/Inc", "Drivers/STM32F4xx_HAL_Driver/Inc",
              "Drivers/STM32F4xx_HAL_Driver/Inc/Legacy", "Drivers/CMSIS/Include",
              "Drivers/CMSIS/Device/ST/STM32F4xx/Include"):

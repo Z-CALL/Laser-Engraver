@@ -3,11 +3,16 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "../../../Core/Inc/step_motor.h"
+#define MOTION_PROFILE_ENABLE 1
+#define MOTION_START_PPS 2000U
+#define MOTION_ACCEL_PPS2 100000U
 #define TIME_DELAY 1
 #define BT_or_TFCard 0
 #define DELAY_QUEUE_SIZE 16
 #define STEP_DIVIDE 16U
 #define LASER_POWER 6U
+#define GOTO_POINT_TIMEOUT (5U * 25000U)
 #define X_ALL_POINT 0x11
 #define Y_ALL_POINT 0x22
 #define WorkSpeed 0x33
@@ -28,14 +33,17 @@
 #define __DMB() ((void)0)
 typedef struct { uint32_t CYCCNT, CTRL; } TestDwt;
 typedef struct { uint32_t DEMCR; } TestDebug;
-typedef struct { uint32_t SR; } TestTimer;
+typedef struct { uint32_t SR, ARR, CR1; } TestTimer;
+#define TIM_CR1_ARPE 0x80U
+#define SET_BIT(reg, bit) ((reg) |= (bit))
+#define CLEAR_BIT(reg, bit) ((reg) &= ~(bit))
 extern TestDwt test_dwt;
 extern TestDebug test_debug;
 extern TestTimer test_timer;
 #define DWT (&test_dwt)
 #define CoreDebug (&test_debug)
 #define TIM2 (&test_timer)
-typedef struct { struct { uint32_t Period, Prescaler; } Init; } TIM_HandleTypeDef;
+typedef struct { TestTimer *Instance; struct { uint32_t Period, Prescaler; } Init; } TIM_HandleTypeDef;
 extern TIM_HandleTypeDef htim2;
 typedef struct {
     uint32_t all_point, cur_point;
@@ -78,6 +86,7 @@ typedef enum { HAL_OK, HAL_ERROR, HAL_BUSY } HAL_StatusTypeDef;
 #define y_dir_pin 3
 uint32_t HAL_GetTick(void);
 uint32_t HAL_RCC_GetHCLKFreq(void);
+uint32_t HAL_RCC_GetPCLK1Freq(void);
 void HAL_Delay(uint32_t ms);
 int HAL_GPIO_ReadPin(int group, int pin);
 void HAL_GPIO_WritePin(int group, int pin, int value);
@@ -87,6 +96,7 @@ HAL_StatusTypeDef HAL_TIM_Base_Start_IT(TIM_HandleTypeDef *timer);
 HAL_StatusTypeDef HAL_TIM_Base_Stop_IT(TIM_HandleTypeDef *timer);
 #define __HAL_TIM_SET_COUNTER(timer, value) ((void)0)
 #define __HAL_TIM_CLEAR_FLAG(timer, flag) ((void)0)
+#define __HAL_TIM_SET_AUTORELOAD(timer, value) ((timer)->Instance->ARR = (value))
 int laser_open(void);
 int laser_close(void);
 int goto_home(void);

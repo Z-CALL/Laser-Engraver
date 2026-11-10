@@ -24,6 +24,46 @@ static uint8_t s_cfg_index, s_cfg_pending, s_error_sent, s_rehome, s_had_job;
 static uint8_t s_frame[4], s_frame_len, s_cmd, s_gray, s_exposure_done;
 static uint16_t s_cfg[5];
 static int8_t s_alarm_id = -1;
+static uint32_t bt_available(void);
+#if MOTION_PROFILE_ENABLE
+static motion_profile s_motion_profile;
+static uint8_t s_motion_axis;
+static uint32_t bt_timer_hz(void)
+{
+    uint32_t clock = HAL_RCC_GetPCLK1Freq();
+    return HAL_RCC_GetHCLKFreq() == clock ? clock : clock * 2U;
+}
+
+static void bt_motion_reset(void)
+{
+    MotionProfile_Reset(&s_motion_profile);
+    s_motion_axis = 0U;
+}
+
+static void bt_motion_prepare(void)
+{
+    const uint32_t pulses = STEP_DIVIDE * 3U;
+    uint8_t axis = y.lock ? 2U : 1U;
+    uint32_t edges = y.lock ? y.divide_step : x.divide_step;
+    uint32_t remaining;
+    if ((edges & 1U) != 0U) return; /* Keep each STEP high/low pair equal. */
+    if (axis != s_motion_axis) {
+        MotionProfile_Reset(&s_motion_profile);
+        s_motion_axis = axis;
+    }
+    if (y.lock) remaining = pulses - edges / 2U;
+    else {
+        uint32_t available = bt_available();
+        uint32_t row_points = x.all_point - x.cur_point;
+        if (available < row_points) row_points = available;
+        remaining = row_points * pulses - edges / 2U;
+    }
+    if (remaining != 0U) {
+        uint32_t ticks = MotionProfile_NextTicks(&s_motion_profile, remaining);
+        __HAL_TIM_SET_AUTORELOAD(&htim2, ticks - 1U);
+    }
+}
+#endif
 #if !TIME_DELAY
 static uint32_t s_laser_start, s_laser_ticks;
 #endif
@@ -54,6 +94,11 @@ static void bt_stop_motion(void)
     sys_state = idle;
     laser_close();
     x.add_flag = 0U;
+#if MOTION_PROFILE_ENABLE
+    bt_motion_reset();
+    __HAL_TIM_SET_AUTORELOAD(&htim2, RASTER_TIM2_PERIOD);
+    SET_BIT(htim2.Instance->CR1, TIM_CR1_ARPE);
+#endif
 }
 
 static void bt_fail(void)
@@ -83,9 +128,12 @@ static void bt_start_job(void)
 uint8_t BT_MotionReady(void)
 {
     if (!s_running || s_paused || x.add_flag || work_cusor >= s_total) return 0U;
-    if (y.lock) return !s_point_active; /* finish row-end exposure before Y moves */
+    if (y.lock && s_point_active) return 0U; /* finish exposure before Y moves */
     if (x.divide_step == 0U && bt_available() == 0U) return 0U;
     if (x.divide_step >= STEP_DIVIDE * 6U - 1U && s_point_active) return 0U;
+#if MOTION_PROFILE_ENABLE
+    bt_motion_prepare();
+#endif
     return 1U;
 }
 
@@ -104,7 +152,8 @@ static void bt_handle_frame(void)
         s_cfg[s_cfg_index++] = ((uint16_t)s_frame[1] << 8) | s_frame[2];
         s_cfg_pending = 0U;
         if (s_cfg_index == 5U) {
-            if (s_cfg[0] == 0U || s_cfg[1] == 0U) { bt_fail(); return; }
+            if (s_cfg[0] == 0U || s_cfg[1] == 0U ||
+                s_cfg[2] == 0U || s_cfg[2] > 100U) { bt_fail(); return; }
             x.all_point = s_cfg[0];
             y.all_point = s_cfg[1];
             x_work_orgin = s_cfg[3];
@@ -207,6 +256,10 @@ static void bt_tick(void)
             HAL_GPIO_WritePin(y_dir_grop, y_dir_pin, GPIO_PIN_RESET);
             if (goto_home() != 1) { bt_fail(); break; }
         }
+#if MOTION_PROFILE_ENABLE
+        if (!MotionProfile_Configure(bt_timer_hz(), (uint32_t)RASTER_TIM2_PERIOD + 1U,
+                s_cfg[2], MOTION_START_PPS, MOTION_ACCEL_PPS2)) { bt_fail(); break; }
+#endif
         if (goto_point((int)x_work_orgin, (int)y_work_orgin) != 1) { bt_fail(); break; }
         HAL_GPIO_WritePin(x_dir_grop, x_dir_pin, GPIO_PIN_SET);
         HAL_GPIO_WritePin(y_dir_grop, y_dir_pin, GPIO_PIN_SET);
@@ -224,6 +277,14 @@ static void bt_tick(void)
             htim2.Init.Period = RASTER_TIM2_PERIOD;
             htim2.Init.Prescaler = 0U;
             if (HAL_TIM_Base_Init(&htim2) != HAL_OK) { bt_fail(); break; }
+#if MOTION_PROFILE_ENABLE
+            /* ARR must take effect in this ISR; no forced update events. */
+            CLEAR_BIT(htim2.Instance->CR1, TIM_CR1_ARPE);
+            bt_motion_reset();
+            HAL_GPIO_WritePin(x_plus_grop, x_plus_pin, GPIO_PIN_RESET);
+            HAL_GPIO_WritePin(y_plus_grop, y_plus_pin, GPIO_PIN_RESET);
+            __HAL_TIM_SET_AUTORELOAD(&htim2, MotionProfile_StartTicks() - 1U);
+#endif
             __HAL_TIM_SET_COUNTER(&htim2, 0U);
             __HAL_TIM_CLEAR_FLAG(&htim2, TIM_FLAG_UPDATE);
             s_state = BT_RUNNING;
@@ -276,6 +337,9 @@ static void bt_tick(void)
         if (!s_point_active && work_cusor < s_total && bt_available() == 0U) {
             s_paused = 1U;
             laser_close();
+#if MOTION_PROFILE_ENABLE
+            bt_motion_reset();
+#endif
         }
         if (s_paused) {
             uint32_t threshold = s_total - work_cusor;
